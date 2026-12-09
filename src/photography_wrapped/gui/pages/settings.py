@@ -33,6 +33,7 @@ from photography_wrapped.backup import BackupError, backup_database, restore_dat
 from photography_wrapped.db import check_integrity
 from photography_wrapped.exports.pdf_report import find_headless_browser
 from photography_wrapped.gui.context import AppContext, AppPaths
+from photography_wrapped.gui.utils import tint_status_item
 from photography_wrapped.media.thumbnails import ThumbnailSafetyError, find_ffmpeg, find_sips
 from photography_wrapped.migrations import get_schema_version
 from photography_wrapped.scanner.exiftool import find_exiftool, get_exiftool_version
@@ -142,9 +143,10 @@ class SettingsPage(QWidget):
         self.theme_combo.addItem("淺色模式 (Light)", "light")
         self.theme_combo.setCurrentIndex(0 if self.ctx.theme == "dark" else 1)
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        self.ctx.theme_changed.connect(self._sync_theme_combo)
         tl.addWidget(self.theme_combo)
         tl.addSpacing(20)
-        tl.addWidget(QLabel("鍵盤導覽快捷鍵：⌘1 ～ ⌘9 切換九大頁面"))
+        tl.addWidget(QLabel("快捷鍵：⌘1 ～ ⌘9 切換頁面 ｜ ⌘F 快速搜尋媒體庫"))
         tl.addStretch(1)
         lay.addWidget(theme_card)
 
@@ -314,7 +316,15 @@ class SettingsPage(QWidget):
 
     def _on_theme_changed(self) -> None:
         mode = str(self.theme_combo.currentData() or "dark")
-        self.ctx.set_theme(mode)
+        if mode != self.ctx.theme:
+            self.ctx.set_theme(mode)
+
+    def _sync_theme_combo(self, mode: str) -> None:
+        idx = self.theme_combo.findData(mode)
+        if idx >= 0 and self.theme_combo.currentIndex() != idx:
+            self.theme_combo.blockSignals(True)
+            self.theme_combo.setCurrentIndex(idx)
+            self.theme_combo.blockSignals(False)
 
     def run_backup(self) -> Path | None:
         if not self.ctx.paths.db_path.is_file():
@@ -424,9 +434,12 @@ class SettingsPage(QWidget):
     def run_doctor(self) -> list[tuple[str, str, str]]:
         checks = collect_doctor_checks(self.ctx.paths)
         self.doctor_table.setRowCount(len(checks))
+        status_labels = {"ok": "✓ 正常", "warning": "⚠ 留意", "error": "✕ 異常"}
         for i, (name, st, detail) in enumerate(checks):
             self.doctor_table.setItem(i, 0, QTableWidgetItem(name))
-            self.doctor_table.setItem(i, 1, QTableWidgetItem(st.upper()))
+            st_item = QTableWidgetItem(status_labels.get(st, st.upper()))
+            tint_status_item(st_item, st if st in ("ok", "warning", "error") else "muted")
+            self.doctor_table.setItem(i, 1, st_item)
             it = QTableWidgetItem(detail)
             it.setToolTip(detail)
             self.doctor_table.setItem(i, 2, it)

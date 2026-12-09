@@ -1,20 +1,20 @@
-"""Persistent Global Job Status Bar visible across all 9 desktop pages."""
+"""Persistent Global Job Status Bar with theme-aware status badge and non-intrusive Toast feedback."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QWidget
 
 from photography_wrapped.gui.context import AppContext
-from photography_wrapped.gui.utils import ElidedLabel, format_bytes, format_eta
+from photography_wrapped.gui.utils import ElidedLabel, format_bytes, format_eta, friendly_scan_status
 from photography_wrapped.services.dashboard_service import get_dashboard_state
 from photography_wrapped.workers.job_control import JobEvent
 
 
 class GlobalStatusBar(QFrame):
-    """Persistent status bar showing live worker progress and Pause/Resume/Cancel controls."""
+    """Persistent status bar showing live worker progress, Toast pills, and Pause/Resume/Cancel controls."""
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -23,22 +23,30 @@ class GlobalStatusBar(QFrame):
         self.setFixedHeight(48)
 
         self._resumable_target: tuple[str, dict[str, Any]] | None = None
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._hide_toast)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 6, 14, 6)
         lay.setSpacing(10)
 
         self.status_badge = QLabel("待命中")
-        self.status_badge.setStyleSheet(
-            "background:#1e293b; color:#93c5fd; border-radius:4px; padding:3px 8px; font-weight:600;"
-        )
+        self.status_badge.setObjectName("StatusBadge")
+        self._set_badge_state("idle", "待命中")
         lay.addWidget(self.status_badge)
 
         self.message_lbl = ElidedLabel(
-            "所有原始素材來源皆受唯讀保護（App 永不改名、搬移或刪除原始檔）",
+            "原始素材嚴格唯讀保護（純 Metadata / EXIF 優先，永不改名、搬移或刪除原檔）",
             elide_mode=Qt.TextElideMode.ElideRight,
         )
         lay.addWidget(self.message_lbl, 2)
+
+        self.toast_lbl = QLabel("")
+        self.toast_lbl.setObjectName("ToastPill")
+        self.toast_lbl.setProperty("kind", "info")
+        self.toast_lbl.setVisible(False)
+        lay.addWidget(self.toast_lbl)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setFixedWidth(180)
@@ -69,16 +77,31 @@ class GlobalStatusBar(QFrame):
         self.ctx.worker.job_event.connect(self._on_job_event)
         self.ctx.worker.job_finished.connect(self._on_job_finished)
         self.ctx.worker.data_changed.connect(lambda _: self.refresh_idle_state())
+        self.ctx.toast_requested.connect(self.show_toast)
         self.refresh_idle_state()
 
+    def _set_badge_state(self, state: str, text: str) -> None:
+        self.status_badge.setText(text)
+        self.status_badge.setProperty("state", state)
+        self.status_badge.style().unpolish(self.status_badge)
+        self.status_badge.style().polish(self.status_badge)
+
+    def show_toast(self, message: str, kind: str = "info", duration_ms: int = 3200) -> None:
+        self.toast_lbl.setText(message)
+        self.toast_lbl.setProperty("kind", kind if kind in ("info", "success", "warning", "error") else "info")
+        self.toast_lbl.style().unpolish(self.toast_lbl)
+        self.toast_lbl.style().polish(self.toast_lbl)
+        self.toast_lbl.setVisible(True)
+        self._toast_timer.start(duration_ms)
+
+    def _hide_toast(self) -> None:
+        self.toast_lbl.setVisible(False)
+
     def _on_job_started(self, _job_id: str, job_type: str, title: str) -> None:
-        self.status_badge.setText("執行中")
-        self.status_badge.setStyleSheet(
-            "background:#1d4ed8; color:#ffffff; border-radius:4px; padding:3px 8px; font-weight:600;"
-        )
+        self._set_badge_state("running", "執行中")
         self.message_lbl.setText(title)
         self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, 0)  # indeterminate until determinate counts arrive
+        self.progress_bar.setRange(0, 0)
         supports_pause = job_type in ("scan", "import_staging")
         self.pause_btn.setEnabled(supports_pause)
         self.resume_btn.setEnabled(False)
@@ -87,15 +110,22 @@ class GlobalStatusBar(QFrame):
     def _on_job_event(self, ev: JobEvent) -> None:
         p = ev.payload or {}
         if ev.job_type == "scan" and ev.event_type == "progress":
-            idx = p.get("indexed", 0)
-            disc = p.get("discovered", 0)
-            err = p.get("failed", 0)
+            idx = int(p.get("indexed", 0))
+            disc = int(p.get("discovered", 0))
+            err = int(p.get("failed", 0))
             br = format_bytes(p.get("bytes_read", 0))
             cur = p.get("current_file", "")
-            self.progress_bar.setRange(0, 0)
-            self.message_lbl.setText(
-                f"掃描中：{cur} ｜ 已索引 {idx}/{disc} ｜ 錯誤 {err} ｜ 已讀 {br}"
-            )
+            if "Immich metadata-only" in ev.message and disc > 0:
+                self.progress_bar.setRange(0, disc)
+                self.progress_bar.setValue(min(idx, disc))
+                self.message_lbl.setText(
+                    f"Immich 純 Metadata 同步：{cur} ({idx}/{disc}，下載照片 0 B)"
+                )
+            else:
+                self.progress_bar.setRange(0, 0)
+                self.message_lbl.setText(
+                    f"掃描中：{cur} ｜ 已索引 {idx}/{disc} ｜ 錯誤 {err} ｜ 已讀 {br}"
+                )
         elif ev.job_type == "import_staging" and ev.event_type == "progress":
             done = int(p.get("files_done", 0))
             total = max(1, int(p.get("files_total", 1)))
@@ -121,21 +151,20 @@ class GlobalStatusBar(QFrame):
         self.cancel_btn.setEnabled(False)
         self.progress_bar.setVisible(False)
         if error:
-            self.status_badge.setText("發生錯誤")
-            self.status_badge.setStyleSheet(
-                "background:#7f1d1d; color:#fecaca; border-radius:4px; padding:3px 8px; font-weight:600;"
-            )
+            self._set_badge_state("error", "發生錯誤")
             self.message_lbl.setText(f"{job_type} 失敗：{str(error).splitlines()[0]}")
         else:
-            self.status_badge.setText("已完成")
-            self.status_badge.setStyleSheet(
-                "background:#14532d; color:#bbf7d0; border-radius:4px; padding:3px 8px; font-weight:600;"
-            )
-            if isinstance(result, list) and result and isinstance(result[0], dict):
-                st = result[0].get("status", "completed")
-                self.message_lbl.setText(f"掃描任務狀態：{st}")
+            self._set_badge_state("success", "已完成")
+            if isinstance(result, dict) and result.get("mode") == "metadata_only":
+                self.message_lbl.setText(
+                    f"Immich 純 Metadata 同步完成：{result.get('files_processed', 0)} 筆（下載照片 0 B）"
+                )
+            elif isinstance(result, list) and result and isinstance(result[0], dict):
+                st = friendly_scan_status(str(result[0].get("status", "completed")))
+                self.message_lbl.setText(f"掃描任務：{st}")
             elif isinstance(result, dict) and "status" in result:
-                self.message_lbl.setText(f"任務狀態：{result['status']}")
+                st = friendly_scan_status(str(result["status"]))
+                self.message_lbl.setText(f"任務狀態：{st}")
             else:
                 self.message_lbl.setText(f"{job_type} 已完成")
         self.refresh_idle_state()
@@ -171,12 +200,12 @@ class GlobalStatusBar(QFrame):
             self.resume_btn.setToolTip("")
 
     def _on_pause_clicked(self) -> None:
-        self.status_badge.setText("暫停中…")
+        self._set_badge_state("warning", "暫停中…")
         self.pause_btn.setEnabled(False)
         self.ctx.worker.request_pause()
 
     def _on_cancel_clicked(self) -> None:
-        self.status_badge.setText("取消中…")
+        self._set_badge_state("warning", "取消中…")
         self.cancel_btn.setEnabled(False)
         self.pause_btn.setEnabled(False)
         self.ctx.worker.request_cancel()

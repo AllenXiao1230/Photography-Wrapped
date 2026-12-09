@@ -422,6 +422,7 @@ class AssetInspectorWidget(QWidget):
         self.load_asset(self._asset_id)
         self.asset_updated.emit(self._asset_id)
         self.ctx.worker.data_changed.emit("override")
+        self.ctx.notify("已儲存人工覆寫（後續掃描永久保留）", "success")
 
     def clear_override(self) -> None:
         if self._asset_id is None:
@@ -430,6 +431,7 @@ class AssetInspectorWidget(QWidget):
         self.load_asset(self._asset_id)
         self.asset_updated.emit(self._asset_id)
         self.ctx.worker.data_changed.emit("override")
+        self.ctx.notify("已清除人工覆寫", "info")
 
     def add_tag(self) -> None:
         if self._asset_id is None:
@@ -441,6 +443,7 @@ class AssetInspectorWidget(QWidget):
         self.tag_input.clear()
         self.load_asset(self._asset_id)
         self.asset_updated.emit(self._asset_id)
+        self.ctx.notify(f"已加入標籤：{name}", "success")
 
     def remove_tag(self) -> None:
         if self._asset_id is None:
@@ -454,6 +457,7 @@ class AssetInspectorWidget(QWidget):
         self.tag_input.clear()
         self.load_asset(self._asset_id)
         self.asset_updated.emit(self._asset_id)
+        self.ctx.notify(f"已移除標籤：{name}", "info")
 
     def add_to_selected_pick(self) -> None:
         if self._asset_id is None or self._detail is None:
@@ -470,6 +474,7 @@ class AssetInspectorWidget(QWidget):
         self.load_asset(self._asset_id)
         self.asset_updated.emit(self._asset_id)
         self.ctx.worker.data_changed.emit("collections")
+        self.ctx.notify(f"已加入精選集：{slug}", "success")
 
     def _selected_location(self) -> dict[str, Any] | None:
         if not self._detail:
@@ -483,12 +488,14 @@ class AssetInspectorWidget(QWidget):
     def _reveal_selected_location(self) -> None:
         loc = self._selected_location()
         if loc:
-            reveal_in_finder(str(loc["absolute_path_snapshot"]))
+            if not reveal_in_finder(str(loc["absolute_path_snapshot"])):
+                self.ctx.notify("此資產為遠端純 Metadata 或目前未掛載，無本機檔案可開啟", "warning")
 
     def _copy_selected_location(self) -> None:
         loc = self._selected_location()
         if loc:
             copy_to_clipboard(str(loc["absolute_path_snapshot"]))
+            self.ctx.notify("已複製路徑至剪貼簿", "success")
 
     def _review_selected_relation(self, status: str) -> None:
         if not self._detail or self._asset_id is None:

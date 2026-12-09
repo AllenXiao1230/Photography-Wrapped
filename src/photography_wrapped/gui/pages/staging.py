@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -37,6 +38,7 @@ from photography_wrapped.gui.utils import (
     format_bytes,
     format_eta,
     open_folder_in_finder,
+    tint_status_item,
 )
 from photography_wrapped.ingestion.immich_client import ImmichClientError, ImmichConnectionConfig
 from photography_wrapped.ingestion.importer import ImportSafetyError
@@ -78,26 +80,35 @@ class StagingPage(QWidget):
         self._last_immich_preview: dict[str, Any] | None = None
         self._batches: list[dict[str, Any]] = []
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 16)
-        lay.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll)
 
-        title = QLabel("暫存匯入 Import Staging")
+        body = QWidget()
+        scroll.setWidget(body)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(24, 18, 24, 20)
+        lay.setSpacing(12)
+
+        title = QLabel("匯入與 Immich 同步")
         title.setObjectName("PageTitle")
         lay.addWidget(title)
 
         banner = QLabel(
-            "節省硬碟空間優先：所有來源皆建議採「純 Metadata / EXIF 唯讀索引」（不複製、不下載照片本體）；本頁亦保留選用之 Copy-Only 暫存複製。"
+            "💡 省空間優先：Immich 與本機資料夾皆支援「純 Metadata / EXIF 唯讀索引」（不下載、不複製照片本體）；下方亦保留選用之 Copy-Only 暫存複製。"
         )
         banner.setObjectName("ReadOnlyBanner")
+        banner.setWordWrap(True)
         lay.addWidget(banner)
 
         # Dual-source input tabs: Local Folder vs Immich Read-Only API
         self.source_tabs = QTabWidget()
         self.local_tab = self._build_local_tab()
         self.immich_tab = self._build_immich_tab()
-        self.source_tabs.addTab(self.local_tab, "本機資料夾（iPhone / Google Takeout）")
-        self.source_tabs.addTab(self.immich_tab, "Immich 伺服器唯讀匯入（Tailscale / 自簽 HTTPS / Cloudflare）")
+        self.source_tabs.addTab(self.local_tab, "📁 本機資料夾（iPhone / Google Takeout）")
+        self.source_tabs.addTab(self.immich_tab, "☁️ Immich 伺服器（Tailscale / 自簽 HTTPS / Cloudflare）")
         lay.addWidget(self.source_tabs)
 
         # Shared Preview Summary & Collisions Card
@@ -254,63 +265,94 @@ class StagingPage(QWidget):
     # ------------------------------------------------------------------
     def _build_immich_tab(self) -> QWidget:
         w = QWidget()
-        grid = QGridLayout(w)
-        grid.setContentsMargins(12, 10, 12, 10)
-        grid.setSpacing(7)
+        vlay = QVBoxLayout(w)
+        vlay.setContentsMargins(14, 12, 14, 12)
+        vlay.setSpacing(10)
 
-        grid.addWidget(QLabel("Immich 網址："), 0, 0)
+        # Row 1: Essential Connection Inputs (URL + API Key with eye toggle)
+        r1 = QHBoxLayout()
+        r1.setSpacing(8)
+        r1.addWidget(QLabel("Immich 網址："))
         self.immich_url_edit = QLineEdit()
         self.immich_url_edit.setPlaceholderText("例如 https://immich.your-domain.com 或 https://100.x.y.z:2283")
-        grid.addWidget(self.immich_url_edit, 0, 1, 1, 3)
+        r1.addWidget(self.immich_url_edit, 3)
 
-        grid.addWidget(QLabel("唯讀 API Key："), 0, 4)
+        r1.addWidget(QLabel("唯讀 API Key："))
         self.immich_key_edit = QLineEdit()
         self.immich_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.immich_key_edit.setPlaceholderText("僅需 asset.read / asset.download / album.read / server.read")
-        grid.addWidget(self.immich_key_edit, 0, 5, 1, 2)
+        self.immich_key_edit.setPlaceholderText("僅需唯讀權限 asset.read / album.read / server.read")
+        r1.addWidget(self.immich_key_edit, 2)
 
-        # Self-signed HTTPS & Cloudflare Access row
+        self._immich_key_eye_btn = QPushButton("👁")
+        self._immich_key_eye_btn.setFixedWidth(36)
+        self._immich_key_eye_btn.setToolTip("顯示 / 隱藏 API Key")
+        self._immich_key_eye_btn.clicked.connect(self._toggle_immich_key_visibility)
+        r1.addWidget(self._immich_key_eye_btn)
+        vlay.addLayout(r1)
+
+        # Row 2: Self-signed toggle + Test/Save/Albums + Advanced Disclosure Toggle
+        conn_row = QHBoxLayout()
+        conn_row.setSpacing(8)
         self.immich_insecure_chk = QCheckBox("允許自簽憑證（跳過 TLS 驗證）")
-        self.immich_insecure_chk.setToolTip("透過自簽憑證 HTTPS 連線（例如 Tailscale 直連來源主機）時請勾選。")
-        grid.addWidget(self.immich_insecure_chk, 1, 0, 1, 2)
+        self.immich_insecure_chk.setToolTip("透過自簽憑證 HTTPS 連線（例如 Tailscale 直連或代理主機）時請勾選。")
+        conn_row.addWidget(self.immich_insecure_chk)
 
+        self.immich_adv_toggle_btn = QPushButton("▸ 進階：自訂 CA / Cloudflare Access")
+        self.immich_adv_toggle_btn.setObjectName("GhostButton")
+        self.immich_adv_toggle_btn.clicked.connect(self._toggle_immich_advanced)
+        conn_row.addWidget(self.immich_adv_toggle_btn)
+
+        conn_row.addStretch(1)
+        self.immich_save_cfg_btn = QPushButton("💾 儲存連線")
+        self.immich_save_cfg_btn.setToolTip("安全儲存至本機（權限 0600，不進 Git）")
+        self.immich_save_cfg_btn.clicked.connect(self.save_immich_settings)
+        self.immich_test_btn = QPushButton("🔌 測試唯讀連線")
+        self.immich_test_btn.clicked.connect(self.run_immich_test_connection)
+        self.immich_load_albums_btn = QPushButton("📚 載入相簿")
+        self.immich_load_albums_btn.clicked.connect(self.load_immich_albums_into_combo)
+        conn_row.addWidget(self.immich_save_cfg_btn)
+        conn_row.addWidget(self.immich_test_btn)
+        conn_row.addWidget(self.immich_load_albums_btn)
+        vlay.addLayout(conn_row)
+
+        # Collapsible Advanced Network Panel (Custom CA + Cloudflare Access Service Token)
+        self.immich_adv_box = QFrame()
+        self.immich_adv_box.setObjectName("Card")
+        adv_lay = QGridLayout(self.immich_adv_box)
+        adv_lay.setContentsMargins(12, 8, 12, 8)
+        adv_lay.setSpacing(8)
+        adv_lay.addWidget(QLabel("自訂 CA 憑證 (.pem)："), 0, 0)
         self.immich_ca_edit = QLineEdit()
-        self.immich_ca_edit.setPlaceholderText("選填：自訂 CA .pem 憑證路徑")
-        ca_btn = QPushButton("CA…")
-        ca_btn.setMaximumWidth(54)
+        self.immich_ca_edit.setPlaceholderText("選填：若想驗證自簽憑證可指定 CA .pem 檔")
+        ca_btn = QPushButton("瀏覽…")
         ca_btn.clicked.connect(self._browse_immich_ca)
         ca_row = QHBoxLayout()
         ca_row.addWidget(self.immich_ca_edit, 1)
         ca_row.addWidget(ca_btn)
-        grid.addLayout(ca_row, 1, 2, 1, 2)
+        adv_lay.addLayout(ca_row, 0, 1, 1, 3)
 
+        adv_lay.addWidget(QLabel("CF-Access-Client-Id："), 1, 0)
         self.immich_cf_id_edit = QLineEdit()
-        self.immich_cf_id_edit.setPlaceholderText("選填：CF-Access-Client-Id")
+        self.immich_cf_id_edit.setPlaceholderText("選填：Cloudflare Zero Trust Service Token ID")
+        adv_lay.addWidget(self.immich_cf_id_edit, 1, 1)
+
+        adv_lay.addWidget(QLabel("CF-Access-Client-Secret："), 1, 2)
         self.immich_cf_secret_edit = QLineEdit()
         self.immich_cf_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.immich_cf_secret_edit.setPlaceholderText("選填：CF-Access-Client-Secret")
-        grid.addWidget(self.immich_cf_id_edit, 1, 4, 1, 2)
-        grid.addWidget(self.immich_cf_secret_edit, 1, 6)
+        self.immich_cf_secret_edit.setPlaceholderText("選填：Cloudflare Zero Trust Secret")
+        adv_lay.addWidget(self.immich_cf_secret_edit, 1, 3)
 
-        # Connection actions & filter row
-        self.immich_save_cfg_btn = QPushButton("儲存連線 (0600)")
-        self.immich_save_cfg_btn.clicked.connect(self.save_immich_settings)
-        self.immich_test_btn = QPushButton("測試唯讀連線")
-        self.immich_test_btn.clicked.connect(self.run_immich_test_connection)
-        self.immich_load_albums_btn = QPushButton("載入相簿")
-        self.immich_load_albums_btn.clicked.connect(self.load_immich_albums_into_combo)
-        self.immich_conn_lbl = ElidedLabel("尚未測試 Immich 連線（100% 唯讀，絕不修改伺服器）")
-        self.immich_conn_lbl.setObjectName("KpiLabel")
+        self.immich_adv_box.setVisible(False)
+        vlay.addWidget(self.immich_adv_box)
 
-        conn_row = QHBoxLayout()
-        conn_row.addWidget(self.immich_save_cfg_btn)
-        conn_row.addWidget(self.immich_test_btn)
-        conn_row.addWidget(self.immich_load_albums_btn)
-        conn_row.addWidget(self.immich_conn_lbl, 1)
-        grid.addLayout(conn_row, 2, 0, 1, 7)
+        # Connection feedback label
+        self.immich_conn_lbl = ElidedLabel("尚未測試 Immich 連線（100% 唯讀，絕不修改伺服器資料）")
+        self.immich_conn_lbl.setObjectName("InfoHint")
+        vlay.addWidget(self.immich_conn_lbl)
 
-        # Filter & Preview / Start row
+        # Row 3: Filter options
         flt_row = QHBoxLayout()
+        flt_row.setSpacing(8)
         flt_row.addWidget(QLabel("年份："))
         self.immich_year_spin = QSpinBox()
         self.immich_year_spin.setRange(0, 2100)
@@ -327,34 +369,77 @@ class StagingPage(QWidget):
         self.immich_fav_only_chk = QCheckBox("僅收藏")
         self.immich_videos_chk = QCheckBox("含影片")
         self.immich_videos_chk.setChecked(True)
-        self.immich_tags_chk = QCheckBox("保留收藏/相簿標籤")
+        self.immich_tags_chk = QCheckBox("保留收藏 / 相簿標籤")
         self.immich_tags_chk.setChecked(True)
         flt_row.addWidget(self.immich_fav_only_chk)
         flt_row.addWidget(self.immich_videos_chk)
         flt_row.addWidget(self.immich_tags_chk)
 
-        flt_row.addWidget(QLabel("標籤："))
+        flt_row.addWidget(QLabel("來源標籤："))
         self.immich_label_edit = QLineEdit("Immich_2026")
-        self.immich_label_edit.setMaximumWidth(120)
+        self.immich_label_edit.setMaximumWidth(130)
         flt_row.addWidget(self.immich_label_edit)
+        flt_row.addStretch(1)
+        vlay.addLayout(flt_row)
 
-        self.immich_preview_btn = QPushButton("1. 唯讀預覽")
-        self.immich_preview_btn.clicked.connect(self.run_immich_preview)
-        self.immich_meta_sync_btn = QPushButton("2. 僅同步 Metadata/EXIF（不下載照片）")
+        # Row 4: Primary Zero-Copy Sync CTA + Optional Staging Download
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.immich_meta_sync_btn = QPushButton("✨ 僅同步 Metadata / EXIF（不下載照片・0 B）")
         self.immich_meta_sync_btn.setObjectName("PrimaryButton")
         self.immich_meta_sync_btn.setToolTip(
             "只從 Immich API 讀取 EXIF、拍攝時間、相機鏡頭、相簿與收藏寫入 SQLite，下載照片本體為 0 bytes！"
         )
         self.immich_meta_sync_btn.clicked.connect(self.start_immich_metadata_only_sync)
+
+        self.immich_preview_btn = QPushButton("1. 唯讀預覽數量")
+        self.immich_preview_btn.clicked.connect(self.run_immich_preview)
         self.immich_copy_btn = QPushButton("下載原檔至 Staging（選用）")
         self.immich_copy_btn.setEnabled(False)
         self.immich_copy_btn.clicked.connect(self.start_immich_copy_to_staging)
-        flt_row.addWidget(self.immich_preview_btn)
-        flt_row.addWidget(self.immich_meta_sync_btn)
-        flt_row.addWidget(self.immich_copy_btn)
-        grid.addLayout(flt_row, 3, 0, 1, 7)
+
+        act_row.addWidget(self.immich_meta_sync_btn)
+        act_row.addStretch(1)
+        act_row.addWidget(self.immich_preview_btn)
+        act_row.addWidget(self.immich_copy_btn)
+        vlay.addLayout(act_row)
+
+        # Next-step banner shown after metadata-only sync completes
+        self.immich_next_row = QWidget()
+        nx_lay = QHBoxLayout(self.immich_next_row)
+        nx_lay.setContentsMargins(0, 2, 0, 0)
+        nx_lay.setSpacing(8)
+        nx_lbl = QLabel("🎉 同步完成！下一步：")
+        nx_lbl.setObjectName("KpiLabel")
+        btn_nx_ins = QPushButton("✨ 前往年度洞察與統計 →")
+        btn_nx_ins.setObjectName("SuccessButton")
+        btn_nx_ins.clicked.connect(lambda: self.ctx.navigate_to("insights"))
+        btn_nx_lib = QPushButton("🖼️ 瀏覽媒體庫")
+        btn_nx_lib.clicked.connect(lambda: self.ctx.navigate_to("library"))
+        btn_nx_out = QPushButton("🎁 輸出 Web / PDF 報告")
+        btn_nx_out.clicked.connect(lambda: self.ctx.navigate_to("outputs"))
+        nx_lay.addWidget(nx_lbl)
+        nx_lay.addWidget(btn_nx_ins)
+        nx_lay.addWidget(btn_nx_lib)
+        nx_lay.addWidget(btn_nx_out)
+        nx_lay.addStretch(1)
+        self.immich_next_row.setVisible(False)
+        vlay.addWidget(self.immich_next_row)
 
         return w
+
+    def _toggle_immich_key_visibility(self) -> None:
+        is_pw = self.immich_key_edit.echoMode() == QLineEdit.EchoMode.Password
+        self.immich_key_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if is_pw else QLineEdit.EchoMode.Password
+        )
+
+    def _toggle_immich_advanced(self) -> None:
+        show = not self.immich_adv_box.isVisible()
+        self.immich_adv_box.setVisible(show)
+        self.immich_adv_toggle_btn.setText(
+            "▾ 隱藏進階網路設定" if show else "▸ 進階：自訂 CA / Cloudflare Access"
+        )
 
     def _immich_config_path(self) -> Path:
         return self.ctx.home_dir / "immich_connection.json"
@@ -369,6 +454,9 @@ class StagingPage(QWidget):
         self.immich_ca_edit.setText(cfg.ca_bundle_path or "")
         self.immich_cf_id_edit.setText(cfg.cf_access_client_id or "")
         self.immich_cf_secret_edit.setText(cfg.cf_access_client_secret or "")
+        if cfg.ca_bundle_path or cfg.cf_access_client_id or cfg.cf_access_client_secret:
+            self.immich_adv_box.setVisible(True)
+            self.immich_adv_toggle_btn.setText("▾ 隱藏進階網路設定")
 
     def current_immich_config(self) -> ImmichConnectionConfig:
         return ImmichConnectionConfig(
@@ -388,7 +476,8 @@ class StagingPage(QWidget):
     def save_immich_settings(self) -> Path:
         cfg = self.current_immich_config()
         saved_path = save_immich_config(self._immich_config_path(), cfg)
-        self.immich_conn_lbl.setText(f"已安全儲存本機連線設定（權限 0600，不進 Git）：{saved_path.name}")
+        self.immich_conn_lbl.setText(f"✓ 已安全儲存本機連線設定（權限 0600，不進 Git）：{saved_path.name}")
+        self.ctx.notify("已儲存 Immich 連線設定 (0600)", "success")
         return saved_path
 
     def run_immich_test_connection(self) -> dict[str, Any] | None:
@@ -396,12 +485,14 @@ class StagingPage(QWidget):
             cfg = self.current_immich_config()
             res = test_immich_connection(cfg)
         except ImmichClientError as exc:
-            self.immich_conn_lbl.setText(f"連線失敗：{exc}")
+            self.immich_conn_lbl.setText(f"✕ 連線失敗：{exc}")
+            self.ctx.notify("Immich 連線失敗，請檢查網址、憑證或 API Key", "error")
             return None
         tls_note = "已驗證 TLS" if res["verify_tls"] else "自簽憑證（跳過驗證）"
         self.immich_conn_lbl.setText(
-            f"唯讀連線成功！Immich v{res['version']} ｜ 使用者：{res['user_name']} ｜ {tls_note}"
+            f"✓ 唯讀連線成功！Immich v{res['version']} ｜ 使用者：{res['user_name']} ｜ {tls_note}"
         )
+        self.ctx.notify(f"Immich v{res['version']} 唯讀連線成功", "success")
         return res
 
     def load_immich_albums_into_combo(self) -> list[dict[str, Any]]:
@@ -700,13 +791,18 @@ class StagingPage(QWidget):
                 self.immich_conn_lbl.setText(f"純 Metadata 同步錯誤：{first_err}")
             else:
                 msg = (
-                    f"Immich 純 Metadata 同步完成（下載照片 0 B）："
+                    f"✓ Immich 純 Metadata 同步完成（下載照片 0 B）："
                     f"共索引 {result.get('files_processed', 0)} 筆"
                     f"（相片 {result.get('photos_indexed', 0)} / 影片 {result.get('videos_indexed', 0)} / "
                     f"收藏 {result.get('favorites_tagged', 0)} / 相簿標籤 {result.get('album_tags_applied', 0)}）"
                 )
                 self.current_file_lbl.setText(msg)
                 self.immich_conn_lbl.setText(msg)
+                self.immich_next_row.setVisible(True)
+                self.ctx.notify(
+                    f"Immich 純 Metadata 同步完成：{result.get('files_processed', 0)} 筆（0 B 下載）",
+                    "success",
+                )
             return
         if job_type == "scan" and error:
             first_err = str(error).splitlines()[0]
@@ -750,6 +846,10 @@ class StagingPage(QWidget):
             for c, text in enumerate(vals):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
+                if c == 2:
+                    st_str = str(b["status"])
+                    lvl = "ok" if st_str == "completed" else ("warning" if "paused" in st_str or "collision" in st_str else ("error" if "error" in st_str or "fail" in st_str else "muted"))
+                    tint_status_item(item, lvl)
                 self.batches_table.setItem(idx, c, item)
         if self._batches and self.batches_table.currentRow() < 0:
             self.batches_table.selectRow(0)

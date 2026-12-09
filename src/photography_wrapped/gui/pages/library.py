@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
@@ -49,6 +49,10 @@ class LibraryPage(QWidget):
         self._offset = 0
         self._limit = 60
         self._view_mode = "grid"  # "grid" | "list"
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(260)
+        self._search_timer.timeout.connect(self._on_filter_changed)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 16, 20, 16)
@@ -76,31 +80,68 @@ class LibraryPage(QWidget):
         hdr.addWidget(self.gen_thumbs_btn)
         lay.addLayout(hdr)
 
-        # Filter Panel (§14.5 complete filter set)
+        # Filter Panel (§14.5 complete filter set, progressive disclosure for clean UX)
         filter_card = QFrame()
         filter_card.setObjectName("Card")
-        fg = QGridLayout(filter_card)
-        fg.setContentsMargins(12, 10, 12, 10)
-        fg.setSpacing(8)
+        fc_lay = QVBoxLayout(filter_card)
+        fc_lay.setContentsMargins(12, 10, 12, 10)
+        fc_lay.setSpacing(8)
+
+        primary_row = QHBoxLayout()
+        primary_row.setSpacing(8)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("搜尋檔名、相對路徑或 SHA-256…")
+        self.search_edit.setPlaceholderText("🔍 即時搜尋檔名、相對路徑或 SHA-256（⌘F）…")
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.returnPressed.connect(self._on_filter_changed)
+        self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
 
         self.year_edit = QLineEdit()
         self.year_edit.setPlaceholderText("年份 e.g. 2026")
-        self.year_edit.setMaximumWidth(100)
+        self.year_edit.setMaximumWidth(105)
+        self.year_edit.setClearButtonEnabled(True)
         self.year_edit.returnPressed.connect(self._on_filter_changed)
-
-        self.month_edit = QLineEdit()
-        self.month_edit.setPlaceholderText("月份 YYYY-MM")
-        self.month_edit.setMaximumWidth(115)
-        self.month_edit.returnPressed.connect(self._on_filter_changed)
 
         self.media_combo = QComboBox()
         self.media_combo.addItem("媒體：全部", "")
-        for mt in ("photo", "video", "audio", "sidecar"):
-            self.media_combo.addItem(mt, mt)
+        for mt, zh in (("photo", "相片 (photo)"), ("video", "影片 (video)"), ("audio", "音訊 (audio)"), ("sidecar", "附屬檔 (sidecar)")):
+            self.media_combo.addItem(zh, mt)
+
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItem("排序：拍攝時間（新→舊）", "captured_desc")
+        self.sort_combo.addItem("排序：拍攝時間（舊→新）", "captured_asc")
+        self.sort_combo.addItem("排序：容量（大→小）", "size_desc")
+        self.sort_combo.addItem("排序：容量（小→大）", "size_asc")
+
+        self.adv_filter_btn = QPushButton("▸ 進階篩選")
+        self.adv_filter_btn.setObjectName("GhostButton")
+        self.adv_filter_btn.clicked.connect(self._toggle_advanced_filters)
+
+        self.apply_btn = QPushButton("篩選")
+        self.apply_btn.setObjectName("PrimaryButton")
+        self.apply_btn.clicked.connect(self._on_filter_changed)
+        self.reset_btn = QPushButton("重設")
+        self.reset_btn.clicked.connect(self.reset_filters)
+
+        primary_row.addWidget(self.search_edit, 3)
+        primary_row.addWidget(self.year_edit)
+        primary_row.addWidget(self.media_combo)
+        primary_row.addWidget(self.sort_combo)
+        primary_row.addWidget(self.adv_filter_btn)
+        primary_row.addWidget(self.apply_btn)
+        primary_row.addWidget(self.reset_btn)
+        fc_lay.addLayout(primary_row)
+
+        # Collapsible Advanced Filters Grid
+        self.adv_filter_box = QWidget()
+        fg = QGridLayout(self.adv_filter_box)
+        fg.setContentsMargins(0, 4, 0, 0)
+        fg.setSpacing(8)
+
+        self.month_edit = QLineEdit()
+        self.month_edit.setPlaceholderText("月份 YYYY-MM")
+        self.month_edit.setClearButtonEnabled(True)
+        self.month_edit.returnPressed.connect(self._on_filter_changed)
 
         self.format_combo = QComboBox()
         self.format_combo.addItem("格式：全部", "")
@@ -141,36 +182,20 @@ class LibraryPage(QWidget):
         self.dup_combo.addItem("僅多副本重複", "yes")
         self.dup_combo.addItem("僅單一位置", "no")
 
-        self.sort_combo = QComboBox()
-        self.sort_combo.addItem("排序：拍攝時間（新→舊）", "captured_desc")
-        self.sort_combo.addItem("排序：拍攝時間（舊→新）", "captured_asc")
-        self.sort_combo.addItem("排序：容量（大→小）", "size_desc")
-        self.sort_combo.addItem("排序：容量（小→大）", "size_asc")
+        fg.addWidget(self.month_edit, 0, 0)
+        fg.addWidget(self.format_combo, 0, 1)
+        fg.addWidget(self.role_combo, 0, 2)
+        fg.addWidget(self.edit_combo, 0, 3)
+        fg.addWidget(self.camera_combo, 0, 4)
 
-        self.apply_btn = QPushButton("篩選")
-        self.apply_btn.setObjectName("PrimaryButton")
-        self.apply_btn.clicked.connect(self._on_filter_changed)
-        self.reset_btn = QPushButton("重設")
-        self.reset_btn.clicked.connect(self.reset_filters)
+        fg.addWidget(self.lens_combo, 1, 0)
+        fg.addWidget(self.source_combo, 1, 1)
+        fg.addWidget(self.meta_status_combo, 1, 2)
+        fg.addWidget(self.curated_combo, 1, 3)
+        fg.addWidget(self.dup_combo, 1, 4)
 
-        fg.addWidget(self.search_edit, 0, 0, 1, 2)
-        fg.addWidget(self.year_edit, 0, 2)
-        fg.addWidget(self.month_edit, 0, 3)
-        fg.addWidget(self.media_combo, 0, 4)
-        fg.addWidget(self.format_combo, 0, 5)
-        fg.addWidget(self.apply_btn, 0, 6)
-
-        fg.addWidget(self.role_combo, 1, 0)
-        fg.addWidget(self.edit_combo, 1, 1)
-        fg.addWidget(self.camera_combo, 1, 2)
-        fg.addWidget(self.lens_combo, 1, 3)
-        fg.addWidget(self.source_combo, 1, 4)
-        fg.addWidget(self.meta_status_combo, 1, 5)
-        fg.addWidget(self.reset_btn, 1, 6)
-
-        fg.addWidget(self.curated_combo, 2, 0)
-        fg.addWidget(self.dup_combo, 2, 1)
-        fg.addWidget(self.sort_combo, 2, 2, 1, 2)
+        self.adv_filter_box.setVisible(False)
+        fc_lay.addWidget(self.adv_filter_box)
         lay.addWidget(filter_card)
 
         for cb in (
@@ -248,26 +273,63 @@ class LibraryPage(QWidget):
         self.set_view_mode("grid")
         self.refresh()
 
+    def _toggle_advanced_filters(self) -> None:
+        show = not self.adv_filter_box.isVisible()
+        self.adv_filter_box.setVisible(show)
+        self._update_adv_filter_label()
+
+    def _active_adv_filter_count(self) -> int:
+        cnt = 0
+        if self.month_edit.text().strip():
+            cnt += 1
+        for cb in (
+            self.format_combo,
+            self.role_combo,
+            self.edit_combo,
+            self.camera_combo,
+            self.lens_combo,
+            self.source_combo,
+            self.meta_status_combo,
+            self.curated_combo,
+            self.dup_combo,
+        ):
+            if cb.currentData():
+                cnt += 1
+        return cnt
+
+    def _update_adv_filter_label(self) -> None:
+        n = self._active_adv_filter_count()
+        arrow = "▾" if self.adv_filter_box.isVisible() else "▸"
+        suffix = f" ({n})" if n > 0 else ""
+        self.adv_filter_btn.setText(f"{arrow} 進階篩選{suffix}")
+
     def set_view_mode(self, mode: str) -> None:
         self._view_mode = "list" if mode == "list" else "grid"
         self.view_stack.setCurrentWidget(
             self.list_table if self._view_mode == "list" else self.grid_view
         )
-        self.grid_btn.setObjectName("PrimaryButton" if self._view_mode == "grid" else "")
-        self.list_btn.setObjectName("PrimaryButton" if self._view_mode == "list" else "")
+        self.grid_btn.setObjectName("PillButton")
+        self.list_btn.setObjectName("PillButton")
+        self.grid_btn.setProperty("active", self._view_mode == "grid")
+        self.list_btn.setProperty("active", self._view_mode == "list")
         for b in (self.grid_btn, self.list_btn):
             b.style().unpolish(b)
             b.style().polish(b)
 
     def reset_filters(self) -> None:
+        self._search_timer.stop()
         self._set_filters_silently({})
         self._offset = 0
+        self._update_adv_filter_label()
         self.refresh()
 
     def apply_params(self, params: dict[str, Any]) -> None:
         """Apply programmatic drill-down filters (e.g. from Insights page)."""
         self.refresh()  # ensure facets (cameras/lenses/sources) are loaded first
         self._set_filters_silently(params)
+        if self._active_adv_filter_count() > 0:
+            self.adv_filter_box.setVisible(True)
+        self._update_adv_filter_label()
         self._offset = 0
         self.refresh()
 
@@ -353,6 +415,7 @@ class LibraryPage(QWidget):
         }
 
     def refresh(self, *, keep_selection: bool = False) -> None:
+        self._update_adv_filter_label()
         prev_asset_id = self.inspector._asset_id if keep_selection else None
         flt = self._current_filters()
         res = query_assets(

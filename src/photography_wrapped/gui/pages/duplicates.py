@@ -254,6 +254,7 @@ class DuplicatesPage(QWidget):
         )
         self.refresh()
         self.ctx.worker.data_changed.emit("duplicates")
+        self.ctx.notify(f"已更新重複群組檢視狀態：{STATUS_LABELS.get(status, status)}", "success")
 
     def _selected_location(self) -> dict[str, Any] | None:
         g = self._selected_group()
@@ -268,9 +269,11 @@ class DuplicatesPage(QWidget):
     def _reveal_selected_location(self) -> None:
         loc = self._selected_location()
         if loc:
-            reveal_in_finder(str(loc["absolute_path_snapshot"]))
+            if not reveal_in_finder(str(loc["absolute_path_snapshot"])):
+                self.ctx.notify("此位置為遠端或目前未掛載，無法在 Finder 開啟", "warning")
 
     def _copy_selected_location(self) -> None:
         loc = self._selected_location()
         if loc:
             copy_to_clipboard(str(loc["absolute_path_snapshot"]))
+            self.ctx.notify("已複製檔案路徑至剪貼簿", "success")

@@ -159,6 +159,7 @@ class AppContext(QObject):
     paths_changed = Signal()
     navigate_requested = Signal(str, object)  # (page_key, optional_params_dict)
     resume_requested = Signal(str, object)  # (job_type, ref_info)
+    toast_requested = Signal(str, str)  # (message, kind: info|success|warning|error)
 
     def __init__(
         self,
@@ -236,3 +237,7 @@ class AppContext(QObject):
 
     def request_resume(self, job_type: str, ref_info: dict[str, Any]) -> None:
         self.resume_requested.emit(job_type, ref_info)
+
+    def notify(self, message: str, kind: str = "info") -> None:
+        """Emit a non-intrusive toast notification in the status bar."""
+        self.toast_requested.emit(message, kind)

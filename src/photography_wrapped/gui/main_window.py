@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -29,6 +28,7 @@ from photography_wrapped.gui.pages.sources import SourcesPage
 from photography_wrapped.gui.pages.staging import StagingPage
 from photography_wrapped.gui.theme import get_stylesheet
 from photography_wrapped.gui.widgets.global_status_bar import GlobalStatusBar
+from photography_wrapped.services.dashboard_service import get_dashboard_state
 
 
 class MainWindow(QMainWindow):
@@ -38,7 +38,7 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.ctx = ctx
         self.setWindowTitle(APP_TITLE)
-        self.resize(1280, 820)
+        self.resize(1320, 840)
         self.setMinimumSize(1024, 680)
 
         central = QWidget()
@@ -66,9 +66,11 @@ class MainWindow(QMainWindow):
         self._build_pages()
 
         self.sidebar.page_selected.connect(lambda key: self.navigate_to(key))
+        self.sidebar.theme_toggle_requested.connect(self._toggle_theme)
         self.ctx.navigate_requested.connect(self._on_navigate_requested)
         self.ctx.resume_requested.connect(self._on_resume_requested)
         self.ctx.theme_changed.connect(self.apply_theme)
+        self.ctx.worker.data_changed.connect(lambda _: self.refresh_sidebar_badges())
 
         # Keyboard shortcuts Cmd+1 .. Cmd+9
         self._shortcuts: list[QShortcut] = []
@@ -76,6 +78,10 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(f"Ctrl+{idx}"), self)
             sc.activated.connect(lambda k=key: self.navigate_to(k))
             self._shortcuts.append(sc)
+
+        # Quick search shortcut Cmd+F -> jump to Library search box
+        self._search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        self._search_shortcut.activated.connect(self._focus_library_search)
 
         self.apply_theme(self.ctx.theme)
         self.navigate_to("dashboard")
@@ -106,8 +112,37 @@ class MainWindow(QMainWindow):
             self.pages[key] = widget
             self.stack.addWidget(widget)
 
+    def _toggle_theme(self) -> None:
+        next_theme = "light" if self.ctx.theme == "dark" else "dark"
+        self.ctx.set_theme(next_theme)
+        self.ctx.notify(
+            "已切換為淺色模式" if next_theme == "light" else "已切換為深色模式",
+            "info",
+        )
+
+    def _focus_library_search(self) -> None:
+        self.navigate_to("library")
+        if hasattr(self.library_page, "search_edit"):
+            self.library_page.search_edit.setFocus()
+            self.library_page.search_edit.selectAll()
+
     def apply_theme(self, theme: str) -> None:
         self.setStyleSheet(get_stylesheet(theme))
+        self.sidebar.set_theme_label(theme)
+
+    def refresh_sidebar_badges(self) -> None:
+        try:
+            st = get_dashboard_state(self.ctx.paths.db_path)
+            ov = st.get("overview") or {}
+            self.sidebar.update_badges(
+                {
+                    "sources": len(st.get("sources") or []),
+                    "library": int(ov.get("unique_assets") or 0),
+                    "duplicates": int(st.get("unreviewed_duplicates_count") or 0),
+                }
+            )
+        except Exception:
+            pass
 
     def navigate_to(self, page_key: str, params: dict[str, Any] | None = None) -> None:
         widget = self.pages.get(page_key)
@@ -120,6 +155,7 @@ class MainWindow(QMainWindow):
         elif hasattr(widget, "refresh"):
             widget.refresh()  # type: ignore[attr-defined]
         self.status_bar.refresh_idle_state()
+        self.refresh_sidebar_badges()
 
     def current_page_key(self) -> str:
         cur = self.stack.currentWidget()

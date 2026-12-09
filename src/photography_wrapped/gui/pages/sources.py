@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
@@ -31,7 +32,10 @@ from photography_wrapped.gui.utils import (
     ElidedLabel,
     copy_to_clipboard,
     format_bytes,
+    friendly_source_type,
     reveal_in_finder,
+    slugify_identifier,
+    tint_status_item,
 )
 from photography_wrapped.models import VALID_SOURCE_TYPES
 from photography_wrapped.services.sources_service import (
@@ -63,22 +67,29 @@ class SourceEditorDialog(QDialog):
         banner.setObjectName("ReadOnlyBanner")
         lay.addWidget(banner)
 
+        self._id_manually_edited = bool(existing)
         form = QFormLayout()
         self.id_edit = QLineEdit(str(existing["id"]) if existing else "")
-        self.id_edit.setPlaceholderText("例如：xm5-sd、mac-photos、storejet-2026")
+        self.id_edit.setPlaceholderText("自動產生（也可自訂，如 xm5-sd、mac-photos）")
         if existing:
             self.id_edit.setReadOnly(True)
+        else:
+            self.id_edit.textEdited.connect(self._on_id_manually_edited)
         form.addRow("來源 ID：", self.id_edit)
 
         self.name_edit = QLineEdit(str(existing["name"]) if existing else "")
-        self.name_edit.setPlaceholderText("例如：Fujifilm X-M5 SD 卡")
+        self.name_edit.setPlaceholderText("例如：Fujifilm X-M5 SD 卡（選資料夾會自動帶入）")
+        if not existing:
+            self.name_edit.textEdited.connect(self._on_name_edited)
         form.addRow("顯示名稱：", self.name_edit)
 
         self.type_combo = QComboBox()
         for t in sorted(VALID_SOURCE_TYPES):
-            self.type_combo.addItem(t)
+            self.type_combo.addItem(f"{friendly_source_type(t)} ({t})", t)
         if existing and existing.get("source_type") in VALID_SOURCE_TYPES:
-            self.type_combo.setCurrentText(str(existing["source_type"]))
+            idx = self.type_combo.findData(str(existing["source_type"]))
+            if idx >= 0:
+                self.type_combo.setCurrentIndex(idx)
         form.addRow("來源類型：", self.type_combo)
 
         path_row = QHBoxLayout()
@@ -114,18 +125,30 @@ class SourceEditorDialog(QDialog):
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
 
+    def _on_id_manually_edited(self, text: str) -> None:
+        self._id_manually_edited = bool(text.strip())
+
+    def _on_name_edited(self, text: str) -> None:
+        if not self._id_manually_edited and not self.id_edit.isReadOnly():
+            self.id_edit.setText(slugify_identifier(text, fallback="source"))
+
     def _browse_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
             self, "選擇唯讀素材來源資料夾", self.path_edit.text() or ""
         )
         if chosen:
             self.path_edit.setText(chosen)
+            folder_name = Path(chosen).name
+            if folder_name and not self.name_edit.text().strip():
+                self.name_edit.setText(folder_name)
+            if folder_name and not self._id_manually_edited and not self.id_edit.isReadOnly():
+                self.id_edit.setText(slugify_identifier(folder_name, fallback="local-source"))
 
     def values(self) -> dict[str, Any]:
         return {
             "source_id": self.id_edit.text().strip(),
             "name": self.name_edit.text().strip(),
-            "source_type": self.type_combo.currentText(),
+            "source_type": str(self.type_combo.currentData() or self.type_combo.currentText()),
             "path": self.path_edit.text().strip(),
             "include_hidden": self.include_hidden_chk.isChecked(),
         }
@@ -175,11 +198,17 @@ class SourcesPage(QWidget):
         self.copy_path_btn = QPushButton("複製路徑")
         self.copy_path_btn.clicked.connect(self._copy_selected_path)
 
+        self.scan_now_btn = QPushButton("🔍 前往掃描")
+        self.scan_now_btn.setObjectName("SuccessButton")
+        self.scan_now_btn.setToolTip("前往掃描引擎並預先勾選此來源")
+        self.scan_now_btn.clicked.connect(self._go_scan_selected)
+
         toolbar.addWidget(self.add_btn)
         toolbar.addWidget(self.edit_btn)
         toolbar.addWidget(self.toggle_btn)
         toolbar.addWidget(self.validate_btn)
         toolbar.addWidget(self.reauthorize_btn)
+        toolbar.addWidget(self.scan_now_btn)
         toolbar.addStretch(1)
         toolbar.addWidget(self.reveal_btn)
         toolbar.addWidget(self.copy_path_btn)
@@ -228,17 +257,19 @@ class SourcesPage(QWidget):
                 reselect_row = idx
             val = src.get("validation") or {}
             if val.get("is_placeholder"):
-                status_txt = "範例 Placeholder"
+                status_txt, st_lvl = "範例 Placeholder", "muted"
+            elif val.get("remote_metadata_only"):
+                status_txt, st_lvl = "☁️ 遠端純 Metadata（0 B）", "info"
             elif val.get("offline"):
-                status_txt = "離線 Offline"
+                status_txt, st_lvl = "⚠ 離線 Offline", "warning"
             elif val.get("available") and val.get("readable"):
-                status_txt = "在線可讀（唯讀）"
+                status_txt, st_lvl = "✓ 在線可讀（唯讀）", "ok"
             else:
-                status_txt = "權限不足／不可讀"
+                status_txt, st_lvl = "✕ 權限不足／不可讀", "error"
             row_vals = [
                 src["id"],
                 src["name"],
-                src["source_type"],
+                friendly_source_type(str(src["source_type"])),
                 status_txt,
                 "啟用" if src["enabled"] else "已停用",
                 f"{src['available_files']} / {src['missing_files']}",
@@ -248,6 +279,8 @@ class SourcesPage(QWidget):
             for c, text in enumerate(row_vals):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
+                if c == 3:
+                    tint_status_item(item, st_lvl)
                 self.table.setItem(idx, c, item)
         if reselect_row >= 0:
             self.table.selectRow(reselect_row)
@@ -273,6 +306,7 @@ class SourcesPage(QWidget):
             self.toggle_btn,
             self.validate_btn,
             self.reauthorize_btn,
+            self.scan_now_btn,
             self.reveal_btn,
             self.copy_path_btn,
         ):
@@ -386,12 +420,23 @@ class SourcesPage(QWidget):
             include_hidden=bool(src["include_hidden"]),
         )
 
+    def _go_scan_selected(self) -> None:
+        src = self._selected_source()
+        if not src:
+            return
+        if str(src["configured_path"]).startswith(("immich://", "http://", "https://")):
+            self.ctx.navigate_to("staging", {"tab": "immich"})
+        else:
+            self.ctx.navigate_to("scanner", {"select_source_id": src["id"]})
+
     def _reveal_selected(self) -> None:
         src = self._selected_source()
         if src:
-            reveal_in_finder(src["configured_path"])
+            if not reveal_in_finder(src["configured_path"]):
+                self.ctx.notify("此來源為遠端或目前未掛載，無法在 Finder 開啟", "warning")
 
     def _copy_selected_path(self) -> None:
         src = self._selected_source()
         if src:
             copy_to_clipboard(src["configured_path"])
+            self.ctx.notify("已複製來源路徑至剪貼簿", "success")

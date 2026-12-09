@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from photography_wrapped.db import connect_db, table_exists
 from photography_wrapped.gui.context import AppContext
-from photography_wrapped.gui.utils import ElidedLabel, format_bytes
+from photography_wrapped.gui.utils import ElidedLabel, format_bytes, tint_status_item
 from photography_wrapped.scanner.scanner import list_scan_errors, list_scan_runs
 from photography_wrapped.services.sources_service import list_sources_with_status
 from photography_wrapped.workers.job_control import JobEvent
@@ -282,16 +282,19 @@ class ScannerPage(QWidget):
             self.source_table.setItem(row_idx, 0, chk)
             self.source_table.setItem(row_idx, 1, QTableWidgetItem(str(s["id"])))
             self.source_table.setItem(row_idx, 2, QTableWidgetItem(str(s["name"])))
-            st_txt = (
-                "遠端純 Metadata（於 Immich 分頁同步）"
-                if is_remote
-                else (
-                    "已停用"
-                    if not s["enabled"]
-                    else ("離線 Offline" if val.get("offline") else ("在線可讀" if online else "需檢查權限"))
-                )
-            )
-            self.source_table.setItem(row_idx, 3, QTableWidgetItem(st_txt))
+            if is_remote:
+                st_txt, st_lvl = "☁️ 遠端純 Metadata（請於 Immich 分頁同步）", "info"
+            elif not s["enabled"]:
+                st_txt, st_lvl = "已停用", "muted"
+            elif val.get("offline"):
+                st_txt, st_lvl = "⚠ 離線 Offline", "warning"
+            elif online:
+                st_txt, st_lvl = "✓ 在線可讀", "ok"
+            else:
+                st_txt, st_lvl = "✕ 需檢查權限", "error"
+            st_item = QTableWidgetItem(st_txt)
+            tint_status_item(st_item, st_lvl)
+            self.source_table.setItem(row_idx, 3, st_item)
             cp = s.get("paused_checkpoint")
             if cp:
                 info = f"已暫停斷點 #{cp['scan_run_id']} (已處理 {cp['files_processed']} 檔)"
