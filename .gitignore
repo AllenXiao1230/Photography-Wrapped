@@ -1,0 +1,65 @@
+# Private user configuration (never commit real paths, devices, or secrets)
+config/sources.json
+config/app.toml
+
+# SQLite databases, WAL files, and local backups
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+backups/
+
+# Generated outputs, exports, thumbnails, caches, and logs
+outputs/*
+!outputs/.gitkeep
+logs/
+*.log
+.cache/
+thumbnails/
+proxies/
+
+# Python virtual environments & build artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# macOS & editor noise
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+
+# Real personal media safety net (never commit personal photos/videos)
+*.raf
+*.RAF
+*.dng
+*.DNG
+*.arw
+*.ARW
+*.cr2
+*.CR2
+*.cr3
+*.CR3
+*.nef
+*.NEF
+*.heic
+*.HEIC
+*.mov
+*.MOV
+*.mp4
+*.MP4

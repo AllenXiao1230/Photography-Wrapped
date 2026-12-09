@@ -1,0 +1,29 @@
+# Photography Wrapped 2026 — Application Configuration Example
+# Copy to config/app.toml (git-ignored) and adjust paths if needed.
+
+[paths]
+database_path = "~/Library/Application Support/PhotographyWrapped/photography.db"
+staging_path = "~/Pictures/PhotographyWrapped-Staging"
+output_path = "./outputs"
+backup_path = "~/Library/Application Support/PhotographyWrapped/backups"
+log_path = "~/Library/Logs/PhotographyWrapped"
+
+[scanner]
+hash_chunk_bytes = 1048576
+exiftool_timeout_seconds = 30
+ffprobe_timeout_seconds = 60
+commit_batch_size = 100
+
+[tools]
+# Leave empty to auto-discover via PATH and common Homebrew locations (/opt/homebrew/bin, /usr/local/bin).
+exiftool_path = ""
+ffprobe_path = ""
+
+[backup]
+keep_last = 10
+backup_before_migration = true
+
+[privacy]
+include_gps_in_exports = false
+include_serial_numbers_in_exports = false
+reverse_geocoding_enabled = false

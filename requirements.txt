@@ -1,0 +1,6 @@
+# Core CLI/Scanner runtime uses Python 3.11+ standard library only.
+# Install full Desktop GUI + Packaging + Tests with:
+#   python -m pip install -e ".[gui,packaging,test]"
+PySide6>=6.7,<7.0
+pyinstaller>=6.0,<7.0
+pytest>=8.0,<10.0

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photography-wrapped"
+version = "0.1.0"
+description = "Local-first, read-only photography inventory, metadata indexer, and annual wrapped analytics engine."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+gui = [
+    "PySide6>=6.7,<7.0",
+]
+packaging = [
+    "pyinstaller>=6.0,<7.0",
+]
+test = [
+    "pytest>=8.0,<10.0",
+]
+
+[project.scripts]
+photo-wrapped = "photography_wrapped.cli:main"
+photo-wrapped-gui = "photography_wrapped.gui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

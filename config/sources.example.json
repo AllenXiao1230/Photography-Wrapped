@@ -1,0 +1,59 @@
+{
+  "database_path": "~/Library/Application Support/PhotographyWrapped/photography.db",
+  "staging_path": "~/Pictures/PhotographyWrapped-Staging",
+  "output_path": "./outputs",
+  "backup_path": "~/Library/Application Support/PhotographyWrapped/backups",
+  "log_path": "~/Library/Logs/PhotographyWrapped",
+  "sources": [
+    {
+      "id": "xm5-sd",
+      "name": "X-M5 SD Card",
+      "type": "camera_card",
+      "path": "/Volumes/REPLACE_WITH_REAL_VOLUME/DCIM",
+      "enabled": false,
+      "read_only": true,
+      "include_hidden": false,
+      "follow_symlinks": false
+    },
+    {
+      "id": "mac-library",
+      "name": "Mac Photo Library",
+      "type": "local_folder",
+      "path": "~/Pictures/Photography",
+      "enabled": false,
+      "read_only": true,
+      "include_hidden": false,
+      "follow_symlinks": false
+    },
+    {
+      "id": "storejet",
+      "name": "StoreJet Archive",
+      "type": "external_drive",
+      "path": "/Volumes/REPLACE_WITH_REAL_VOLUME",
+      "enabled": false,
+      "read_only": true,
+      "include_hidden": false,
+      "follow_symlinks": false
+    },
+    {
+      "id": "iphone-staging",
+      "name": "iPhone Import",
+      "type": "staging",
+      "path": "~/Pictures/PhotographyWrapped-Staging/iPhone",
+      "enabled": false,
+      "read_only": true,
+      "include_hidden": false,
+      "follow_symlinks": false
+    },
+    {
+      "id": "google-photos-staging",
+      "name": "Google Photos Import",
+      "type": "staging",
+      "path": "~/Pictures/PhotographyWrapped-Staging/GooglePhotos",
+      "enabled": false,
+      "read_only": true,
+      "include_hidden": false,
+      "follow_symlinks": false
+    }
+  ]
+}
