@@ -1,4 +1,4 @@
-"""Page 3: Import Staging — copy-only preview, copy to staging, progress/cancel/resume, and safe cleanup."""
+"""Page 3: Import Staging — copy-only local folder & Immich Read-Only API staging with preview, cancel, resume, and safe cleanup."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -22,8 +23,10 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -35,7 +38,17 @@ from photography_wrapped.gui.utils import (
     format_eta,
     open_folder_in_finder,
 )
+from photography_wrapped.ingestion.immich_client import ImmichClientError, ImmichConnectionConfig
 from photography_wrapped.ingestion.importer import ImportSafetyError
+from photography_wrapped.services.immich_service import (
+    apply_immich_labels_for_batch,
+    create_immich_staging_batch,
+    list_immich_albums,
+    load_immich_config,
+    preview_immich_import,
+    save_immich_config,
+    test_immich_connection,
+)
 from photography_wrapped.services.sources_service import add_or_update_source
 from photography_wrapped.services.staging_service import (
     cleanup_incomplete_staging_batch,
@@ -44,41 +57,158 @@ from photography_wrapped.services.staging_service import (
     list_staging_batches,
     preview_staging_import,
 )
+from photography_wrapped.workers.immich_worker import run_immich_staging_worker
 from photography_wrapped.workers.job_control import JobEvent
 from photography_wrapped.workers.staging_worker import run_staging_worker
 
 
 class StagingPage(QWidget):
-    """Copy-only Import Staging page for iPhone exports and Google Takeout folders.
+    """Copy-only Import Staging page for iPhone/Takeout folders AND self-hosted Immich servers.
 
-    NEVER offers Move or Delete on original export folders.
+    NEVER offers Move or Delete on original export folders or Immich server assets.
     """
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.ctx = ctx
         self._last_preview: dict[str, Any] | None = None
+        self._last_immich_preview: dict[str, Any] | None = None
         self._batches: list[dict[str, Any]] = []
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
 
         title = QLabel("暫存匯入 Import Staging")
         title.setObjectName("PageTitle")
         lay.addWidget(title)
 
         banner = QLabel(
-            "僅限複製（Copy-Only）：絕不搬移或刪除您的原始 iPhone 匯出或 Google Takeout 資料夾；同名異檔絕不覆蓋。"
+            "僅限複製（Copy-Only）：絕不搬移或刪除您的原始 iPhone 匯出、Google Takeout 或 Immich 伺服器照片；同名異檔絕不覆蓋。"
         )
         banner.setObjectName("ReadOnlyBanner")
         lay.addWidget(banner)
 
-        # Step 1: Select export folder & label
-        step1 = QFrame()
-        step1.setObjectName("Card")
-        s1_lay = QVBoxLayout(step1)
-        s1_lay.setContentsMargins(14, 12, 14, 12)
+        # Dual-source input tabs: Local Folder vs Immich Read-Only API
+        self.source_tabs = QTabWidget()
+        self.local_tab = self._build_local_tab()
+        self.immich_tab = self._build_immich_tab()
+        self.source_tabs.addTab(self.local_tab, "本機資料夾（iPhone / Google Takeout）")
+        self.source_tabs.addTab(self.immich_tab, "Immich 伺服器唯讀匯入（Tailscale / 自簽 HTTPS / Cloudflare）")
+        lay.addWidget(self.source_tabs)
+
+        # Shared Preview Summary & Collisions Card
+        preview_card = QFrame()
+        preview_card.setObjectName("Card")
+        p_lay = QVBoxLayout(preview_card)
+        p_lay.setContentsMargins(14, 8, 14, 8)
+        p_lay.setSpacing(5)
+        p_title = QLabel("唯讀預覽摘要（按下開始複製前不會寫入任何檔案）")
+        p_title.setObjectName("SectionTitle")
+        self.preview_summary_lbl = QLabel("尚未執行預覽。請選擇本機資料夾或設定 Immich 連線後點擊「唯讀預覽」。")
+        self.preview_summary_lbl.setWordWrap(True)
+        p_lay.addWidget(p_title)
+        p_lay.addWidget(self.preview_summary_lbl)
+
+        self.collisions_table = QTableWidget(0, 2)
+        self.collisions_table.setHorizontalHeaderLabels(["衝突檔案路徑 (不會被覆蓋)", "衝突原因"])
+        self.collisions_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.collisions_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.collisions_table.setMaximumHeight(85)
+        self.collisions_table.setVisible(False)
+        p_lay.addWidget(self.collisions_table)
+        lay.addWidget(preview_card)
+
+        # Live Progress Card
+        prog_card = QFrame()
+        prog_card.setObjectName("Card")
+        pr_lay = QVBoxLayout(prog_card)
+        pr_lay.setContentsMargins(14, 8, 14, 8)
+        pr_lay.setSpacing(5)
+        pr_top = QHBoxLayout()
+        self.current_file_lbl = ElidedLabel("目前無執行中的複製／下載任務")
+        self.pause_btn = QPushButton("暫停")
+        self.pause_btn.setEnabled(False)
+        self.pause_btn.clicked.connect(self.ctx.worker.request_pause)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.ctx.worker.request_cancel)
+        pr_top.addWidget(self.current_file_lbl, 1)
+        pr_top.addWidget(self.pause_btn)
+        pr_top.addWidget(self.cancel_btn)
+        pr_lay.addLayout(pr_top)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        pr_lay.addWidget(self.progress_bar)
+
+        self.metrics_lbl = QLabel("已複製：0 ｜ 跳過重複：0 ｜ 衝突：0 ｜ 錯誤：0 ｜ 速度：— ｜ ETA：—")
+        self.metrics_lbl.setObjectName("KpiLabel")
+        pr_lay.addWidget(self.metrics_lbl)
+        lay.addWidget(prog_card)
+
+        # Staging Batches History & Recovery Actions
+        hist_hdr = QHBoxLayout()
+        hist_title = QLabel("Staging 批次紀錄與安全恢復")
+        hist_title.setObjectName("SectionTitle")
+        hist_hdr.addWidget(hist_title)
+        hist_hdr.addStretch(1)
+
+        self.resume_batch_btn = QPushButton("繼續未完成批次 (Resume)")
+        self.resume_batch_btn.clicked.connect(self.resume_selected_batch)
+        self.sync_immich_labels_btn = QPushButton("同步 Immich 收藏／相簿標籤")
+        self.sync_immich_labels_btn.clicked.connect(self.sync_selected_immich_labels)
+        self.cleanup_batch_btn = QPushButton("清理 App 未完成暫存檔")
+        self.cleanup_batch_btn.setObjectName("DangerButton")
+        self.cleanup_batch_btn.clicked.connect(self.cleanup_selected_batch)
+        self.manifest_btn = QPushButton("檢視 Manifest")
+        self.manifest_btn.clicked.connect(self.view_selected_manifest)
+        self.open_dest_btn = QPushButton("開啟 Staging 資料夾")
+        self.open_dest_btn.clicked.connect(self._open_selected_dest)
+        self.add_source_btn = QPushButton("加入 Sources 並前往掃描")
+        self.add_source_btn.setObjectName("PrimaryButton")
+        self.add_source_btn.clicked.connect(self.register_selected_batch_as_source)
+
+        for b in (
+            self.resume_batch_btn,
+            self.sync_immich_labels_btn,
+            self.cleanup_batch_btn,
+            self.manifest_btn,
+            self.open_dest_btn,
+            self.add_source_btn,
+        ):
+            hist_hdr.addWidget(b)
+        lay.addLayout(hist_hdr)
+
+        self.batches_table = QTableWidget(0, 7)
+        self.batches_table.setHorizontalHeaderLabels(
+            ["批次 #", "標籤", "狀態", "已複製 / 總數", "跳過 / 衝突 / 錯誤", "已複製容量", "Staging 目的地"]
+        )
+        self.batches_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.batches_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.batches_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.batches_table.setAlternatingRowColors(True)
+        self.batches_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.batches_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.batches_table.itemSelectionChanged.connect(self._update_batch_buttons)
+        lay.addWidget(self.batches_table, 1)
+
+        self._load_saved_immich_config()
+
+        self.ctx.worker.job_started.connect(self._on_job_started)
+        self.ctx.worker.job_event.connect(self._on_job_event)
+        self.ctx.worker.job_finished.connect(self._on_job_finished)
+        self.ctx.worker.data_changed.connect(lambda _: self.refresh_batches())
+        self.refresh_batches()
+
+    # ------------------------------------------------------------------
+    # Tab 1: Local folder (iPhone / Google Takeout)
+    # ------------------------------------------------------------------
+    def _build_local_tab(self) -> QWidget:
+        w = QWidget()
+        s1_lay = QVBoxLayout(w)
+        s1_lay.setContentsMargins(12, 10, 12, 10)
         s1_lay.setSpacing(8)
 
         row1 = QHBoxLayout()
@@ -111,108 +241,248 @@ class StagingPage(QWidget):
         row2.addWidget(self.preview_btn)
         row2.addWidget(self.copy_btn)
         s1_lay.addLayout(row2)
-        lay.addWidget(step1)
+        return w
 
-        # Step 2: Read-only Preview Summary & Collisions
-        preview_card = QFrame()
-        preview_card.setObjectName("Card")
-        p_lay = QVBoxLayout(preview_card)
-        p_lay.setContentsMargins(14, 10, 14, 10)
-        p_lay.setSpacing(6)
-        p_title = QLabel("唯讀預覽摘要（按下 Copy to Staging 前不會複製任何位元組）")
-        p_title.setObjectName("SectionTitle")
-        self.preview_summary_lbl = QLabel("尚未執行預覽。請選擇來源資料夾後點擊「唯讀預覽」。")
-        self.preview_summary_lbl.setWordWrap(True)
-        p_lay.addWidget(p_title)
-        p_lay.addWidget(self.preview_summary_lbl)
+    # ------------------------------------------------------------------
+    # Tab 2: Immich Read-Only API (Tailscale / Self-Signed HTTPS / Cloudflare)
+    # ------------------------------------------------------------------
+    def _build_immich_tab(self) -> QWidget:
+        w = QWidget()
+        grid = QGridLayout(w)
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setSpacing(7)
 
-        self.collisions_table = QTableWidget(0, 2)
-        self.collisions_table.setHorizontalHeaderLabels(["衝突檔案路徑 (不會被覆蓋)", "衝突原因"])
-        self.collisions_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.collisions_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.collisions_table.setMaximumHeight(95)
-        self.collisions_table.setVisible(False)
-        p_lay.addWidget(self.collisions_table)
-        lay.addWidget(preview_card)
+        grid.addWidget(QLabel("Immich 網址："), 0, 0)
+        self.immich_url_edit = QLineEdit()
+        self.immich_url_edit.setPlaceholderText("例如 https://immich.your-domain.com 或 https://100.x.y.z:2283")
+        grid.addWidget(self.immich_url_edit, 0, 1, 1, 3)
 
-        # Step 3: Live Progress Card
-        prog_card = QFrame()
-        prog_card.setObjectName("Card")
-        pr_lay = QVBoxLayout(prog_card)
-        pr_lay.setContentsMargins(14, 10, 14, 10)
-        pr_lay.setSpacing(6)
-        pr_top = QHBoxLayout()
-        self.current_file_lbl = ElidedLabel("目前無執行中的複製任務")
-        self.pause_btn = QPushButton("暫停")
-        self.pause_btn.setEnabled(False)
-        self.pause_btn.clicked.connect(self.ctx.worker.request_pause)
-        self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self.ctx.worker.request_cancel)
-        pr_top.addWidget(self.current_file_lbl, 1)
-        pr_top.addWidget(self.pause_btn)
-        pr_top.addWidget(self.cancel_btn)
-        pr_lay.addLayout(pr_top)
+        grid.addWidget(QLabel("唯讀 API Key："), 0, 4)
+        self.immich_key_edit = QLineEdit()
+        self.immich_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.immich_key_edit.setPlaceholderText("僅需 asset.read / asset.download / album.read / server.read")
+        grid.addWidget(self.immich_key_edit, 0, 5, 1, 2)
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        pr_lay.addWidget(self.progress_bar)
+        # Self-signed HTTPS & Cloudflare Access row
+        self.immich_insecure_chk = QCheckBox("允許自簽憑證（跳過 TLS 驗證）")
+        self.immich_insecure_chk.setToolTip("透過自簽憑證 HTTPS 連線（例如 Tailscale 直連來源主機）時請勾選。")
+        grid.addWidget(self.immich_insecure_chk, 1, 0, 1, 2)
 
-        self.metrics_lbl = QLabel("已複製：0 ｜ 跳過重複：0 ｜ 衝突：0 ｜ 錯誤：0 ｜ 速度：— ｜ ETA：—")
-        self.metrics_lbl.setObjectName("KpiLabel")
-        pr_lay.addWidget(self.metrics_lbl)
-        lay.addWidget(prog_card)
+        self.immich_ca_edit = QLineEdit()
+        self.immich_ca_edit.setPlaceholderText("選填：自訂 CA .pem 憑證路徑")
+        ca_btn = QPushButton("CA…")
+        ca_btn.setMaximumWidth(54)
+        ca_btn.clicked.connect(self._browse_immich_ca)
+        ca_row = QHBoxLayout()
+        ca_row.addWidget(self.immich_ca_edit, 1)
+        ca_row.addWidget(ca_btn)
+        grid.addLayout(ca_row, 1, 2, 1, 2)
 
-        # Step 4: Staging Batches History & Recovery Actions
-        hist_hdr = QHBoxLayout()
-        hist_title = QLabel("Staging 批次紀錄與安全恢復")
-        hist_title.setObjectName("SectionTitle")
-        hist_hdr.addWidget(hist_title)
-        hist_hdr.addStretch(1)
+        self.immich_cf_id_edit = QLineEdit()
+        self.immich_cf_id_edit.setPlaceholderText("選填：CF-Access-Client-Id")
+        self.immich_cf_secret_edit = QLineEdit()
+        self.immich_cf_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.immich_cf_secret_edit.setPlaceholderText("選填：CF-Access-Client-Secret")
+        grid.addWidget(self.immich_cf_id_edit, 1, 4, 1, 2)
+        grid.addWidget(self.immich_cf_secret_edit, 1, 6)
 
-        self.resume_batch_btn = QPushButton("繼續未完成批次 (Resume)")
-        self.resume_batch_btn.clicked.connect(self.resume_selected_batch)
-        self.cleanup_batch_btn = QPushButton("清理 App 未完成暫存檔")
-        self.cleanup_batch_btn.setObjectName("DangerButton")
-        self.cleanup_batch_btn.clicked.connect(self.cleanup_selected_batch)
-        self.manifest_btn = QPushButton("檢視 Manifest")
-        self.manifest_btn.clicked.connect(self.view_selected_manifest)
-        self.open_dest_btn = QPushButton("開啟 Staging 資料夾")
-        self.open_dest_btn.clicked.connect(self._open_selected_dest)
-        self.add_source_btn = QPushButton("加入 Sources 並前往掃描")
-        self.add_source_btn.setObjectName("PrimaryButton")
-        self.add_source_btn.clicked.connect(self.register_selected_batch_as_source)
+        # Connection actions & filter row
+        self.immich_save_cfg_btn = QPushButton("儲存連線 (0600)")
+        self.immich_save_cfg_btn.clicked.connect(self.save_immich_settings)
+        self.immich_test_btn = QPushButton("測試唯讀連線")
+        self.immich_test_btn.clicked.connect(self.run_immich_test_connection)
+        self.immich_load_albums_btn = QPushButton("載入相簿")
+        self.immich_load_albums_btn.clicked.connect(self.load_immich_albums_into_combo)
+        self.immich_conn_lbl = ElidedLabel("尚未測試 Immich 連線（100% 唯讀，絕不修改伺服器）")
+        self.immich_conn_lbl.setObjectName("KpiLabel")
 
-        for b in (
-            self.resume_batch_btn,
-            self.cleanup_batch_btn,
-            self.manifest_btn,
-            self.open_dest_btn,
-            self.add_source_btn,
-        ):
-            hist_hdr.addWidget(b)
-        lay.addLayout(hist_hdr)
+        conn_row = QHBoxLayout()
+        conn_row.addWidget(self.immich_save_cfg_btn)
+        conn_row.addWidget(self.immich_test_btn)
+        conn_row.addWidget(self.immich_load_albums_btn)
+        conn_row.addWidget(self.immich_conn_lbl, 1)
+        grid.addLayout(conn_row, 2, 0, 1, 7)
 
-        self.batches_table = QTableWidget(0, 7)
-        self.batches_table.setHorizontalHeaderLabels(
-            ["批次 #", "標籤", "狀態", "已複製 / 總數", "跳過 / 衝突 / 錯誤", "已複製容量", "Staging 目的地"]
+        # Filter & Preview / Start row
+        flt_row = QHBoxLayout()
+        flt_row.addWidget(QLabel("年份："))
+        self.immich_year_spin = QSpinBox()
+        self.immich_year_spin.setRange(0, 2100)
+        self.immich_year_spin.setSpecialValueText("全部")
+        self.immich_year_spin.setValue(2026)
+        flt_row.addWidget(self.immich_year_spin)
+
+        flt_row.addWidget(QLabel("相簿："))
+        self.immich_album_combo = QComboBox()
+        self.immich_album_combo.addItem("全部相簿", "")
+        self.immich_album_combo.setMinimumWidth(140)
+        flt_row.addWidget(self.immich_album_combo)
+
+        self.immich_fav_only_chk = QCheckBox("僅收藏")
+        self.immich_videos_chk = QCheckBox("含影片")
+        self.immich_videos_chk.setChecked(True)
+        self.immich_tags_chk = QCheckBox("保留收藏/相簿標籤")
+        self.immich_tags_chk.setChecked(True)
+        flt_row.addWidget(self.immich_fav_only_chk)
+        flt_row.addWidget(self.immich_videos_chk)
+        flt_row.addWidget(self.immich_tags_chk)
+
+        flt_row.addWidget(QLabel("標籤："))
+        self.immich_label_edit = QLineEdit("Immich_2026")
+        self.immich_label_edit.setMaximumWidth(120)
+        flt_row.addWidget(self.immich_label_edit)
+
+        self.immich_preview_btn = QPushButton("1. 唯讀預覽 Immich")
+        self.immich_preview_btn.clicked.connect(self.run_immich_preview)
+        self.immich_copy_btn = QPushButton("2. 開始從 Immich 下載至 Staging")
+        self.immich_copy_btn.setObjectName("PrimaryButton")
+        self.immich_copy_btn.setEnabled(False)
+        self.immich_copy_btn.clicked.connect(self.start_immich_copy_to_staging)
+        flt_row.addWidget(self.immich_preview_btn)
+        flt_row.addWidget(self.immich_copy_btn)
+        grid.addLayout(flt_row, 3, 0, 1, 7)
+
+        return w
+
+    def _immich_config_path(self) -> Path:
+        return self.ctx.home_dir / "immich_connection.json"
+
+    def _load_saved_immich_config(self) -> None:
+        cfg = load_immich_config(self._immich_config_path())
+        if cfg is None:
+            return
+        self.immich_url_edit.setText(cfg.base_url)
+        self.immich_key_edit.setText(cfg.api_key)
+        self.immich_insecure_chk.setChecked(not cfg.verify_tls)
+        self.immich_ca_edit.setText(cfg.ca_bundle_path or "")
+        self.immich_cf_id_edit.setText(cfg.cf_access_client_id or "")
+        self.immich_cf_secret_edit.setText(cfg.cf_access_client_secret or "")
+
+    def current_immich_config(self) -> ImmichConnectionConfig:
+        return ImmichConnectionConfig(
+            base_url=self.immich_url_edit.text().strip(),
+            api_key=self.immich_key_edit.text().strip(),
+            verify_tls=not self.immich_insecure_chk.isChecked(),
+            ca_bundle_path=self.immich_ca_edit.text().strip() or None,
+            cf_access_client_id=self.immich_cf_id_edit.text().strip() or None,
+            cf_access_client_secret=self.immich_cf_secret_edit.text().strip() or None,
         )
-        self.batches_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.batches_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.batches_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.batches_table.setAlternatingRowColors(True)
-        self.batches_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.batches_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        self.batches_table.itemSelectionChanged.connect(self._update_batch_buttons)
-        lay.addWidget(self.batches_table, 1)
 
-        self.ctx.worker.job_started.connect(self._on_job_started)
-        self.ctx.worker.job_event.connect(self._on_job_event)
-        self.ctx.worker.job_finished.connect(self._on_job_finished)
-        self.ctx.worker.data_changed.connect(lambda _: self.refresh_batches())
+    def _browse_immich_ca(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "選擇自訂 CA 憑證檔 (.pem / .crt)", "", "Certificates (*.pem *.crt *.cer)")
+        if p:
+            self.immich_ca_edit.setText(p)
+
+    def save_immich_settings(self) -> Path:
+        cfg = self.current_immich_config()
+        saved_path = save_immich_config(self._immich_config_path(), cfg)
+        self.immich_conn_lbl.setText(f"已安全儲存本機連線設定（權限 0600，不進 Git）：{saved_path.name}")
+        return saved_path
+
+    def run_immich_test_connection(self) -> dict[str, Any] | None:
+        try:
+            cfg = self.current_immich_config()
+            res = test_immich_connection(cfg)
+        except ImmichClientError as exc:
+            self.immich_conn_lbl.setText(f"連線失敗：{exc}")
+            return None
+        tls_note = "已驗證 TLS" if res["verify_tls"] else "自簽憑證（跳過驗證）"
+        self.immich_conn_lbl.setText(
+            f"唯讀連線成功！Immich v{res['version']} ｜ 使用者：{res['user_name']} ｜ {tls_note}"
+        )
+        return res
+
+    def load_immich_albums_into_combo(self) -> list[dict[str, Any]]:
+        try:
+            albums = list_immich_albums(self.current_immich_config())
+        except ImmichClientError as exc:
+            self.immich_conn_lbl.setText(f"讀取相簿失敗：{exc}")
+            return []
+        self.immich_album_combo.clear()
+        self.immich_album_combo.addItem("全部相簿", "")
+        for a in albums:
+            self.immich_album_combo.addItem(f"{a['albumName']} ({a['assetCount']})", a["id"])
+        self.immich_conn_lbl.setText(f"已載入 {len(albums)} 個 Immich 相簿（唯讀）")
+        return albums
+
+    def run_immich_preview(self) -> dict[str, Any] | None:
+        try:
+            cfg = self.current_immich_config()
+            year_val = self.immich_year_spin.value()
+            preview = preview_immich_import(
+                cfg,
+                self.ctx.paths.staging_path,
+                label=self.immich_label_edit.text().strip() or "Immich_2026",
+                year=year_val if year_val > 0 else None,
+                album_id=self.immich_album_combo.currentData() or None,
+                favorites_only=self.immich_fav_only_chk.isChecked(),
+                include_videos=self.immich_videos_chk.isChecked(),
+                include_album_tags=self.immich_tags_chk.isChecked(),
+            )
+        except (ImmichClientError, ImportSafetyError, ValueError) as exc:
+            self.immich_conn_lbl.setText(f"預覽失敗：{exc}")
+            return None
+
+        self._last_immich_preview = preview
+        self.collisions_table.setVisible(False)
+        self.preview_summary_lbl.setText(
+            f"Immich 來源：{preview['source_root']} → 目的地：{preview['destination_root']}\n"
+            f"總項目數：{preview['files_total']}（相片 {preview['photos_count']} ｜ 影片 {preview['videos_count']} ｜ 收藏 {preview['favorites_count']}）｜ "
+            f"預估容量：{format_bytes(preview['bytes_total'])}\n"
+            f"本地已存在同名檔（將比對 SHA-256，相同跳過、不同絕不覆蓋）：{preview['existing_on_disk']}\n"
+            f"Manifest 檔名：{preview['manifest_name']}"
+        )
+        self.immich_copy_btn.setEnabled(preview["files_total"] > 0 and not self.ctx.worker.is_busy())
+        return preview
+
+    def start_immich_copy_to_staging(self) -> int | None:
+        if self.ctx.worker.is_busy():
+            QMessageBox.information(self, "背景任務執行中", "請先等待目前任務結束或取消。")
+            return None
+        try:
+            cfg = self.current_immich_config()
+            save_immich_config(self._immich_config_path(), cfg)
+            year_val = self.immich_year_spin.value()
+            created = create_immich_staging_batch(
+                self.ctx.paths.db_path,
+                cfg,
+                self.ctx.paths.staging_path,
+                label=self.immich_label_edit.text().strip() or "Immich_2026",
+                year=year_val if year_val > 0 else None,
+                album_id=self.immich_album_combo.currentData() or None,
+                favorites_only=self.immich_fav_only_chk.isChecked(),
+                include_videos=self.immich_videos_chk.isChecked(),
+                include_album_tags=self.immich_tags_chk.isChecked(),
+            )
+        except (ImmichClientError, ImportSafetyError, ValueError) as exc:
+            self.immich_conn_lbl.setText(f"建立 Immich 批次失敗：{exc}")
+            return None
+
+        batch_id = int(created["batch_id"])
         self.refresh_batches()
+        self.launch_immich_staging_batch(batch_id, created["label"], cfg=cfg)
+        return batch_id
 
+    def launch_immich_staging_batch(
+        self,
+        batch_id: int,
+        label: str = "",
+        *,
+        cfg: ImmichConnectionConfig | None = None,
+        retry_errors: bool = False,
+    ) -> None:
+        eff_cfg = cfg or load_immich_config(self._immich_config_path()) or self.current_immich_config()
+        self.ctx.worker.start_job(
+            job_type="import_staging",
+            title=f"從 Immich 下載至 Staging #{batch_id} ({label})",
+            target=run_immich_staging_worker,
+            args=(str(self.ctx.paths.db_path), batch_id, eff_cfg.to_worker_dict()),
+            kwargs={"retry_errors": retry_errors},
+        )
+
+    # ------------------------------------------------------------------
+    # Local folder actions (preserved 100%)
+    # ------------------------------------------------------------------
     def _browse_source_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
             self, "選擇要複製至 Staging 的來源資料夾", self.source_dir_edit.text() or ""
@@ -286,6 +556,18 @@ class StagingPage(QWidget):
         return batch_id
 
     def launch_staging_batch(self, batch_id: int, label: str = "") -> None:
+        # Automatically route Immich batches to the Immich download worker!
+        try:
+            b = get_staging_batch(self.ctx.paths.db_path, batch_id)
+            if str(b.get("source_root", "")).startswith("immich://"):
+                self.launch_immich_staging_batch(
+                    batch_id,
+                    label or str(b.get("label", "")),
+                    retry_errors=(b.get("status") == "completed_with_errors"),
+                )
+                return
+        except Exception:
+            pass
         self.ctx.worker.start_job(
             job_type="import_staging",
             title=f"複製至 Staging #{batch_id} ({label})",
@@ -293,11 +575,15 @@ class StagingPage(QWidget):
             args=(str(self.ctx.paths.db_path), batch_id),
         )
 
+    # ------------------------------------------------------------------
+    # Shared Worker Signals & Batch Table
+    # ------------------------------------------------------------------
     def _on_job_started(self, _jid: str, job_type: str, title: str) -> None:
         is_stage = job_type == "import_staging"
         self.pause_btn.setEnabled(is_stage)
         self.cancel_btn.setEnabled(is_stage)
         self.copy_btn.setEnabled(False)
+        self.immich_copy_btn.setEnabled(False)
         if is_stage:
             self.current_file_lbl.setText(title)
 
@@ -310,7 +596,7 @@ class StagingPage(QWidget):
             total = max(1, int(p.get("files_total", 1)))
             self.progress_bar.setRange(0, total)
             self.progress_bar.setValue(min(done, total))
-            self.current_file_lbl.setText(f"正在複製：{p.get('current_file', '')}")
+            self.current_file_lbl.setText(f"進行中：{p.get('current_file', '')}")
             speed = format_bytes(p.get("speed_bps", 0)) + "/s"
             eta = format_eta(p.get("eta_seconds"))
             self.metrics_lbl.setText(
@@ -325,6 +611,8 @@ class StagingPage(QWidget):
         self.cancel_btn.setEnabled(False)
         if self._last_preview and self._last_preview.get("files_total", 0) > 0:
             self.copy_btn.setEnabled(True)
+        if self._last_immich_preview and self._last_immich_preview.get("files_total", 0) > 0:
+            self.immich_copy_btn.setEnabled(True)
         if job_type != "import_staging":
             return
         if error:
@@ -369,9 +657,15 @@ class StagingPage(QWidget):
         b = self._selected_batch()
         has = b is not None
         status = str(b["status"]) if b else ""
-        can_resume = has and status in ("paused", "cancelled", "previewed") and not self.ctx.worker.is_busy()
+        is_immich = bool(b and str(b.get("source_root", "")).startswith("immich://"))
+        can_resume = (
+            has
+            and status in ("paused", "cancelled", "previewed", "completed_with_errors")
+            and not self.ctx.worker.is_busy()
+        )
         can_cleanup = has and status in ("paused", "cancelled", "failed") and not self.ctx.worker.is_busy()
         self.resume_batch_btn.setEnabled(can_resume)
+        self.sync_immich_labels_btn.setEnabled(has and is_immich and status != "cleaned_up")
         self.cleanup_batch_btn.setEnabled(can_cleanup)
         self.manifest_btn.setEnabled(has)
         self.open_dest_btn.setEnabled(has)
@@ -382,6 +676,22 @@ class StagingPage(QWidget):
         if b is None:
             return
         self.launch_staging_batch(int(b["id"]), str(b["label"]))
+
+    def sync_selected_immich_labels(self) -> dict[str, Any] | None:
+        b = self._selected_batch()
+        if b is None:
+            return None
+        try:
+            res = apply_immich_labels_for_batch(self.ctx.paths.db_path, int(b["id"]))
+        except Exception as exc:
+            self.immich_conn_lbl.setText(f"標籤同步失敗：{exc}")
+            return None
+        self.immich_conn_lbl.setText(
+            f"Immich 標籤同步完成：配對 {res['matched_assets']} 筆資產 ｜ "
+            f"收藏 {res['favorites_tagged']} ｜ 相簿標籤 {res['album_tags_applied']}（尚未掃描：{res['unmatched_assets']}）"
+        )
+        self.ctx.worker.data_changed.emit("labels")
+        return res
 
     def cleanup_selected_batch(self, *, skip_confirm_for_test: bool = False) -> dict[str, Any] | None:
         b = self._selected_batch()
@@ -394,7 +704,7 @@ class StagingPage(QWidget):
                 "確認清理 App 未完成暫存檔",
                 f"此操作只會刪除本 App 在批次 #{b['id']} 複製到以下 staging 目錄中的未完成檔案：\n\n"
                 f"{dest}\n\n"
-                "您的原始匯出資料夾與既有的衝突檔案絕不會被修改或刪除。確定要繼續嗎？",
+                "您的原始匯出資料夾、Immich 伺服器與既有的衝突檔案絕不會被修改或刪除。確定要繼續嗎？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )

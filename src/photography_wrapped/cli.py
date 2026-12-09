@@ -36,10 +36,21 @@ from photography_wrapped.exports.report_data import (
     build_annual_analytics_snapshot,
     export_annual_analytics_json,
 )
+from photography_wrapped.ingestion.immich_client import (
+    ImmichClientError,
+    ImmichConnectionConfig,
+)
 from photography_wrapped.ingestion.importer import (
     ImportSafetyError,
     import_folder,
     list_import_runs,
+)
+from photography_wrapped.services.immich_service import (
+    apply_immich_labels_for_batch,
+    create_immich_staging_batch,
+    execute_immich_staging_batch,
+    preview_immich_import,
+    test_immich_connection,
 )
 from photography_wrapped.logging_config import configure_logging, sanitize_path_for_log
 from photography_wrapped.media.thumbnails import (
@@ -1259,6 +1270,102 @@ def _cmd_validate_media(args: argparse.Namespace) -> int:
     return 2 if any_issue else 0
 
 
+def _immich_cfg_from_args(args: argparse.Namespace) -> ImmichConnectionConfig:
+    api_key = args.api_key or os.environ.get("IMMICH_API_KEY", "")
+    cf_id = getattr(args, "cf_access_client_id", None) or os.environ.get("CF_ACCESS_CLIENT_ID")
+    cf_secret = getattr(args, "cf_access_client_secret", None) or os.environ.get(
+        "CF_ACCESS_CLIENT_SECRET"
+    )
+    return ImmichConnectionConfig(
+        base_url=args.url,
+        api_key=api_key,
+        verify_tls=not bool(getattr(args, "insecure", False)),
+        ca_bundle_path=getattr(args, "ca_bundle", None),
+        cf_access_client_id=cf_id,
+        cf_access_client_secret=cf_secret,
+    )
+
+
+def _cmd_immich_test(args: argparse.Namespace) -> int:
+    res = test_immich_connection(_immich_cfg_from_args(args))
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Immich read-only connection OK: v{res['version']} | user={res['user_name']} "
+            f"| host={res['host']} | verify_tls={res['verify_tls']}"
+        )
+    return 0
+
+
+def _cmd_immich_import(args: argparse.Namespace) -> int:
+    cfg_app = _load_effective_config(args)
+    im_cfg = _immich_cfg_from_args(args)
+    staging_root = Path(args.staging).expanduser() if args.staging else cfg_app.staging_path
+    eff_year = args.year if args.year and args.year > 0 else None
+    if args.dry_run:
+        prev = preview_immich_import(
+            im_cfg,
+            staging_root,
+            label=args.label,
+            year=eff_year,
+            album_id=args.album_id,
+            favorites_only=bool(args.favorites_only),
+            include_videos=not bool(args.photos_only),
+            include_album_tags=not bool(args.no_album_tags),
+        )
+        if args.json:
+            print(json.dumps(prev, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Immich dry-run preview ({prev['source_root']} -> {prev['destination_root']}): "
+                f"total={prev['files_total']} (photos={prev['photos_count']}, videos={prev['videos_count']}, "
+                f"favorites={prev['favorites_count']}, est_size={_format_bytes(prev['bytes_total'])})"
+            )
+        return 0
+
+    created = create_immich_staging_batch(
+        cfg_app.database_path,
+        im_cfg,
+        staging_root,
+        label=args.label,
+        year=eff_year,
+        album_id=args.album_id,
+        favorites_only=bool(args.favorites_only),
+        include_videos=not bool(args.photos_only),
+        include_album_tags=not bool(args.no_album_tags),
+    )
+    res = execute_immich_staging_batch(cfg_app.database_path, int(created["batch_id"]), im_cfg)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Immich staging batch #{res['id']} finished: status={res['status']} | "
+            f"copied={res['files_copied']} | skipped={res['files_skipped']} | "
+            f"collisions={res['collisions']} | errors={res['errors']}"
+        )
+    return 0 if res["status"] == "completed" else 2
+
+
+def _cmd_immich_sync_labels(args: argparse.Namespace) -> int:
+    cfg_app = _load_effective_config(args)
+    res = apply_immich_labels_for_batch(
+        cfg_app.database_path,
+        int(args.batch_id),
+        tag_favorites=not bool(args.no_favorites),
+        tag_albums=not bool(args.no_albums),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Immich labels synced for batch #{res['batch_id']}: matched={res['matched_assets']}, "
+            f"favorites={res['favorites_tagged']}, album_tags={res['album_tags_applied']}, "
+            f"unmatched={res['unmatched_assets']}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photo-wrapped",
@@ -1571,6 +1678,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--json", action="store_true", help="Emit JSON output")
     p_val.set_defaults(func=_cmd_validate_media)
 
+    # Immich Read-Only API -> Staging commands
+    p_imm = subparsers.add_parser(
+        "immich",
+        help="Read-only Immich server import (supports Tailscale, self-signed HTTPS, Cloudflare proxy)",
+    )
+    imm_sub = p_imm.add_subparsers(dest="immich_command", required=True)
+
+    def _add_immich_conn_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--url", required=True, help="Immich server URL (e.g. https://immich.example.com)")
+        sp.add_argument("--api-key", help="Immich read-only API key (or set IMMICH_API_KEY env var)")
+        sp.add_argument("--insecure", action="store_true", help="Allow self-signed HTTPS certificates")
+        sp.add_argument("--ca-bundle", help="Optional custom CA certificate .pem file")
+        sp.add_argument("--cf-access-client-id", help="Optional Cloudflare Access Client ID")
+        sp.add_argument("--cf-access-client-secret", help="Optional Cloudflare Access Client Secret")
+
+    p_im_test = imm_sub.add_parser("test", help="Test read-only connection to Immich server")
+    _add_immich_conn_args(p_im_test)
+    p_im_test.add_argument("--json", action="store_true")
+    p_im_test.set_defaults(func=_cmd_immich_test)
+
+    p_im_imp = imm_sub.add_parser("import", help="Copy-only download of originals from Immich into staging")
+    _add_immich_conn_args(p_im_imp)
+    p_im_imp.add_argument("--label", default="Immich_2026", help="Staging subfolder label")
+    p_im_imp.add_argument("--year", type=int, default=2026, help="Filter assets by year (omit or 0 for all)")
+    p_im_imp.add_argument("--album-id", help="Optional single Immich album ID")
+    p_im_imp.add_argument("--favorites-only", action="store_true")
+    p_im_imp.add_argument("--photos-only", action="store_true")
+    p_im_imp.add_argument("--no-album-tags", action="store_true")
+    p_im_imp.add_argument("--staging", help="Override staging root directory")
+    p_im_imp.add_argument("--dry-run", action="store_true", help="Read-only preview without downloading")
+    p_im_imp.add_argument("--json", action="store_true")
+    p_im_imp.set_defaults(func=_cmd_immich_import)
+
+    p_im_lbl = imm_sub.add_parser("sync-labels", help="Apply Immich Favorites & Album names to scanned assets")
+    p_im_lbl.add_argument("batch_id", type=int, help="Immich staging batch ID")
+    p_im_lbl.add_argument("--no-favorites", action="store_true")
+    p_im_lbl.add_argument("--no-albums", action="store_true")
+    p_im_lbl.add_argument("--json", action="store_true")
+    p_im_lbl.set_defaults(func=_cmd_immich_sync_labels)
+
     return parser
 
 
@@ -1583,6 +1730,7 @@ def main(argv: list[str] | None = None) -> int:
     except (
         ConfigError,
         ImportSafetyError,
+        ImmichClientError,
         MigrationError,
         BackupError,
         ThumbnailSafetyError,

@@ -90,14 +90,25 @@ cp config/sources.example.json config/sources.json
 - 確認路徑無誤後才將該來源的 `"enabled"` 設為 `true`。
 - 維持 `"read_only": true` 與 `"follow_symlinks": false`（系統亦會強制驗證）。
 
-### 3. 匯入 iPhone / Google Takeout 至 Staging（Copy-only）
+### 3. 匯入 iPhone / Google Takeout / Immich 伺服器至 Staging（Copy-only）
 
 ```bash
+# 本機匯出資料夾（iPhone / Google Takeout）
 photo-wrapped import-folder "/path/to/iphone-export" --label iPhone
 photo-wrapped import-folder "/path/to/google-takeout" --label GooglePhotos
+
+# 自架 Immich 伺服器（支援 Tailscale、自簽 HTTPS 與 Cloudflare Proxy / Access；100% 唯讀）
+export IMMICH_API_KEY="your-readonly-api-key"
+photo-wrapped immich test --url "https://immich.your-domain.com" --insecure
+photo-wrapped immich import --url "https://immich.your-domain.com" --year 2026 --label Immich_2026 --insecure --dry-run
+photo-wrapped immich import --url "https://immich.your-domain.com" --year 2026 --label Immich_2026 --insecure
+# 掃描完成後同步 Immich 愛心收藏與相簿名稱成為本機標籤
+photo-wrapped immich sync-labels <batch_id>
 ```
 
-可先加 `--dry-run` 預覽；匯入後會於 staging 目錄產生 `import_manifest_<timestamp>.json`（Scanner 會自動排除 manifest 本身）。
+> 桌面 App 內的 **Import Staging → Immich 伺服器唯讀匯入** 分頁亦提供完整圖形介面（含自簽憑證開關、自訂 CA `.pem`、Cloudflare Access Service Token、相簿篩選、斷點續傳與一鍵同步收藏／相簿標籤）。
+
+可先加 `--dry-run` 預覽；匯入後會於 staging 目錄產生 `import_manifest_*.json`（Scanner 會自動排除 manifest 本身）。
 
 ### 4. 驗證來源、Dry-Run 預覽與唯讀掃描
 

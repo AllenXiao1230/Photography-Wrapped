@@ -18,6 +18,7 @@ a = Analysis(
     hiddenimports=[
         "photography_wrapped.workers.scan_worker",
         "photography_wrapped.workers.staging_worker",
+        "photography_wrapped.workers.immich_worker",
         "photography_wrapped.workers.thumbnail_worker",
         "photography_wrapped.workers.output_worker",
     ],
