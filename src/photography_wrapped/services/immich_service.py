@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from photography_wrapped import __version__
-from photography_wrapped.db import connect_db, table_exists, utc_now_iso
+from photography_wrapped.db import connect_db, table_exists, upsert_source, utc_now_iso
 from photography_wrapped.ingestion.immich_client import (
     ImmichClientError,
     ImmichConnectionConfig,
@@ -20,8 +21,16 @@ from photography_wrapped.ingestion.immich_client import (
 )
 from photography_wrapped.ingestion.importer import ImportSafetyError, _sanitize_label
 from photography_wrapped.migrations import apply_migrations
+from photography_wrapped.models import (
+    PhotoMetadataRecord,
+    SourceConfig,
+    VideoMetadataRecord,
+)
 from photography_wrapped.review.labels import tag_asset
+from photography_wrapped.scanner.classify import classify_asset
+from photography_wrapped.scanner.file_types import detect_file_type_by_name
 from photography_wrapped.scanner.hashing import sha256_file
+from photography_wrapped.scanner.normalize import normalize_timestamp
 from photography_wrapped.workers.job_control import JobController, JobEvent, record_job_event
 
 SAFE_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -818,3 +827,751 @@ def apply_immich_labels_for_batch(
         "favorites_tagged": favorites_tagged,
         "album_tags_applied": album_tags_applied,
     }
+
+
+def _parse_immich_content_key(raw_checksum: Any, asset_id: str) -> str:
+    """Build deterministic content dedup key from Immich base64 SHA-1 checksum without downloading media."""
+    if isinstance(raw_checksum, str) and raw_checksum.strip():
+        s = raw_checksum.strip()
+        try:
+            decoded = base64.b64decode(s, validate=True)
+            if decoded:
+                return f"immich:sha1:{decoded.hex()}"
+        except Exception:
+            if re.fullmatch(r"[0-9a-fA-F]{40,64}", s):
+                return f"immich:hash:{s.lower()}"
+    return f"immich:id:{asset_id}"
+
+
+def _parse_exposure_seconds(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if float(raw) > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if "/" in text:
+        parts = text.split("/", 1)
+        try:
+            num = float(parts[0].strip())
+            den = float(parts[1].strip())
+            if den > 0 and num > 0:
+                return num / den
+        except ValueError:
+            return None
+    try:
+        val = float(text)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_immich_duration(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val > 0 else None
+    text = str(raw).strip()
+    if not text or text == "0:00:00.00000" or text == "0:00:00.000":
+        return None
+    parts = text.split(":")
+    try:
+        if len(parts) == 3:
+            total = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            return total if total > 0 else None
+        if len(parts) == 2:
+            total = int(parts[0]) * 60 + float(parts[1])
+            return total if total > 0 else None
+        val = float(text)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return None
+
+
+def sync_immich_metadata_only(
+    db_path: Path,
+    cfg: ImmichConnectionConfig,
+    *,
+    source_id: str = "immich-metadata",
+    source_name: str | None = None,
+    year: int | None = 2026,
+    album_id: str | None = None,
+    favorites_only: bool = False,
+    include_videos: bool = True,
+    tag_favorites: bool = True,
+    tag_albums: bool = True,
+    control: JobController | None = None,
+) -> dict[str, Any]:
+    """Zero-copy read-only metadata & EXIF sync directly from Immich API into SQLite.
+
+    NEVER downloads photo or video media bytes to disk — uses ~1-3 KB per asset in SQLite only.
+    Preserves manual user classifications (`classification_method='user'`) and `user_overrides`.
+    """
+    resolved_db = Path(db_path).expanduser()
+    apply_migrations(resolved_db, backup_before_migration=False)
+
+    client = ImmichReadOnlyClient(cfg)
+    if control is not None:
+        control.emit(
+            JobEvent(
+                job_type="scan",
+                event_type="started",
+                message=f"Fetching metadata & EXIF from Immich ({cfg.sanitized_host()})...",
+            )
+        )
+
+    assets = client.search_assets(
+        year=year,
+        album_id=album_id,
+        favorites_only=favorites_only,
+        include_videos=include_videos,
+    )
+    album_map = _collect_album_map(
+        client, album_id=album_id, include_album_tags=tag_albums
+    )
+
+    host = cfg.sanitized_host()
+    clean_source_id = re.sub(r"[^A-Za-z0-9._-]+", "-", source_id.strip()).strip("-") or "immich-metadata"
+    eff_source_name = (
+        source_name.strip()
+        if source_name and source_name.strip()
+        else f"Immich Metadata ({year or 'All'})"
+    )
+    configured_uri = f"immich://{host}"
+    now = utc_now_iso()
+
+    src_cfg = SourceConfig(
+        id=clean_source_id,
+        name=eff_source_name,
+        source_type="external_drive",
+        configured_path=configured_uri,
+        resolved_path=Path(configured_uri),
+        enabled=True,
+        read_only=True,
+        include_hidden=False,
+        follow_symlinks=False,
+    )
+
+    stats: dict[str, Any] = {
+        "mode": "metadata_only",
+        "media_bytes_downloaded": 0,
+        "source_id": clean_source_id,
+        "host": host,
+        "year": year,
+        "scan_run_id": None,
+        "status": "completed",
+        "files_discovered": len(assets),
+        "files_processed": 0,
+        "assets_created": 0,
+        "locations_created": 0,
+        "photos_indexed": 0,
+        "videos_indexed": 0,
+        "favorites_tagged": 0,
+        "album_tags_applied": 0,
+        "live_photo_relations_created": 0,
+        "errors_count": 0,
+    }
+
+    with connect_db(resolved_db, read_only=False) as conn:
+        upsert_source(conn, src_cfg, now=now)
+        cur = conn.execute(
+            """
+            INSERT INTO scan_runs (
+                source_id, started_at, finished_at, status,
+                files_discovered, files_processed, assets_created, locations_created,
+                errors_count, scanner_version, config_snapshot_json
+            )
+            VALUES (?, ?, NULL, 'running', ?, 0, 0, 0, 0, ?, ?);
+            """,
+            (
+                clean_source_id,
+                now,
+                len(assets),
+                __version__,
+                json.dumps(
+                    {
+                        "mode": "immich_metadata_only",
+                        "connection": cfg.to_safe_dict(),
+                        "year": year,
+                        "album_id": album_id,
+                        "favorites_only": favorites_only,
+                        "include_videos": include_videos,
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+        scan_run_id = int(cur.lastrowid)
+        stats["scan_run_id"] = scan_run_id
+        record_job_event(
+            conn,
+            job_type="scan",
+            job_ref_id=scan_run_id,
+            event_type="started",
+            message=f"Immich metadata-only sync #{scan_run_id} ({len(assets)} assets, 0 media bytes downloaded)",
+        )
+        conn.commit()
+
+        used_rel_paths: set[str] = set()
+        immich_id_to_db_asset_id: dict[str, int] = {}
+        live_photo_links: list[tuple[str, str]] = []
+        tags_to_apply: list[tuple[int, str, str]] = []
+
+        was_cancelled = False
+        for idx, asset in enumerate(assets, start=1):
+            if control is not None and (control.is_cancelled() or control.is_paused()):
+                was_cancelled = True
+                break
+
+            im_id = str(asset["id"])
+            atype = str(asset.get("type") or "IMAGE").upper()
+            is_video = atype == "VIDEO"
+            orig_name = _sanitize_filename(
+                str(asset.get("originalFileName") or ""), im_id, "video" if is_video else "photo"
+            )
+            ft = detect_file_type_by_name(orig_name)
+            media_type = "video" if is_video else (ft.media_type if ft.media_type == "photo" else "photo")
+            file_format = ft.file_format if ft.file_format != "unknown" else ("mp4" if is_video else "jpg")
+            ext = ft.extension or file_format
+
+            yr, mo = _extract_year_month(asset)
+            rel_path = f"{yr}/{mo}/{orig_name}"
+            if rel_path.lower() in used_rel_paths:
+                p_obj = Path(orig_name)
+                rel_path = f"{yr}/{mo}/{p_obj.stem}_{im_id[:8]}{p_obj.suffix}"
+            used_rel_paths.add(rel_path.lower())
+
+            exif = asset.get("exifInfo") or {}
+            file_size = _estimate_asset_size(asset)
+            width = _safe_int(exif.get("exifImageWidth"))
+            height = _safe_int(exif.get("exifImageHeight"))
+            duration_sec = _parse_immich_duration(asset.get("duration")) if is_video else None
+
+            raw_dt = (
+                exif.get("dateTimeOriginal")
+                or asset.get("localDateTime")
+                or asset.get("fileCreatedAt")
+            )
+            tz_hint = exif.get("timeZone")
+            norm_ts = normalize_timestamp(
+                str(raw_dt) if raw_dt else None,
+                offset_value=str(tz_hint)
+                if (tz_hint and re.match(r"^[+-]\d{2}:?\d{2}$", str(tz_hint)))
+                else None,
+                source="immich_exif" if exif.get("dateTimeOriginal") else "immich_local_datetime",
+            )
+            camera_make = (str(exif["make"]).strip() or None) if exif.get("make") else None
+            camera_model = (str(exif["model"]).strip() or None) if exif.get("model") else None
+            lens_model = (str(exif["lensModel"]).strip() or None) if exif.get("lensModel") else None
+            focal_mm = _safe_float(exif.get("focalLength"))
+            aperture = _safe_float(exif.get("fNumber"))
+            shutter_sec = _parse_exposure_seconds(exif.get("exposureTime"))
+            iso_val = _safe_int(exif.get("iso"))
+            gps_lat = _safe_float(exif.get("latitude"))
+            gps_lon = _safe_float(exif.get("longitude"))
+            if gps_lat == 0.0 and gps_lon == 0.0:
+                gps_lat, gps_lon = None, None
+            orientation = _safe_int(exif.get("orientation"))
+
+            has_any_meta = any(
+                x is not None
+                for x in (
+                    norm_ts.local,
+                    norm_ts.utc,
+                    camera_make,
+                    camera_model,
+                    lens_model,
+                    focal_mm,
+                    aperture,
+                    iso_val,
+                    duration_sec,
+                    width,
+                )
+            )
+            meta_status = "ok" if has_any_meta else "metadata_empty"
+
+            photo_rec: PhotoMetadataRecord | None = None
+            video_rec: VideoMetadataRecord | None = None
+            if is_video:
+                video_rec = VideoMetadataRecord(
+                    metadata_status=meta_status,
+                    retryable=False,
+                    captured_at_raw=norm_ts.raw,
+                    captured_at_local=norm_ts.local,
+                    captured_at_utc=norm_ts.utc,
+                    captured_at_source=norm_ts.source,
+                    timezone_status=norm_ts.timezone_status,
+                    duration_seconds=duration_sec,
+                    width=width,
+                    height=height,
+                    camera_make=camera_make,
+                    camera_model=camera_model,
+                    gps_latitude=gps_lat,
+                    gps_longitude=gps_lon,
+                    tool_name="immich_api",
+                    tool_version=__version__,
+                    extracted_at=now,
+                )
+            else:
+                photo_rec = PhotoMetadataRecord(
+                    metadata_status=meta_status,
+                    retryable=False,
+                    captured_at_raw=norm_ts.raw,
+                    captured_at_local=norm_ts.local,
+                    captured_at_utc=norm_ts.utc,
+                    captured_at_source=norm_ts.source,
+                    timezone_status=norm_ts.timezone_status,
+                    camera_make=camera_make,
+                    camera_model=camera_model,
+                    lens_model=lens_model,
+                    focal_length_mm=focal_mm,
+                    aperture=aperture,
+                    shutter_seconds=shutter_sec,
+                    iso=iso_val,
+                    width=width,
+                    height=height,
+                    orientation=orientation,
+                    gps_latitude=gps_lat,
+                    gps_longitude=gps_lon,
+                    tool_name="immich_api",
+                    tool_version=__version__,
+                    extracted_at=now,
+                )
+
+            cls_res = classify_asset(
+                ft,
+                source_type="external_drive",
+                source_id=clean_source_id,
+                photo_metadata=photo_rec,
+                video_metadata=video_rec,
+            )
+
+            content_key = _parse_immich_content_key(asset.get("checksum"), im_id)
+            existing_asset = conn.execute(
+                "SELECT id, classification_method FROM media_assets WHERE sha256 = ?;",
+                (content_key,),
+            ).fetchone()
+
+            if existing_asset is None:
+                acur = conn.execute(
+                    """
+                    INSERT INTO media_assets (
+                        sha256, media_type, file_format, file_size, width, height, duration_seconds,
+                        asset_role, edit_status, classification_method, classification_confidence,
+                        classification_reason, first_seen_at, last_seen_at, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        content_key,
+                        media_type,
+                        file_format,
+                        file_size,
+                        width,
+                        height,
+                        duration_sec,
+                        cls_res.asset_role,
+                        cls_res.edit_status,
+                        cls_res.classification_method,
+                        cls_res.classification_confidence,
+                        cls_res.classification_reason,
+                        now,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                db_asset_id = int(acur.lastrowid)
+                stats["assets_created"] += 1
+            else:
+                db_asset_id = int(existing_asset["id"])
+                if existing_asset["classification_method"] != "user":
+                    conn.execute(
+                        """
+                        UPDATE media_assets
+                        SET width = COALESCE(?, width),
+                            height = COALESCE(?, height),
+                            duration_seconds = COALESCE(?, duration_seconds),
+                            asset_role = ?,
+                            edit_status = ?,
+                            classification_method = ?,
+                            classification_confidence = ?,
+                            classification_reason = ?,
+                            last_seen_at = ?,
+                            updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (
+                            width,
+                            height,
+                            duration_sec,
+                            cls_res.asset_role,
+                            cls_res.edit_status,
+                            cls_res.classification_method,
+                            cls_res.classification_confidence,
+                            cls_res.classification_reason,
+                            now,
+                            now,
+                            db_asset_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE media_assets SET last_seen_at = ? WHERE id = ?;",
+                        (now, db_asset_id),
+                    )
+
+            immich_id_to_db_asset_id[im_id] = db_asset_id
+            if asset.get("livePhotoVideoId"):
+                live_photo_links.append((im_id, str(asset["livePhotoVideoId"])))
+
+            # Upsert remote metadata-only file_location
+            remote_uri = f"immich://{host}/assets/{im_id}"
+            loc_exists = conn.execute(
+                "SELECT id FROM file_locations WHERE source_id = ? AND relative_path = ?;",
+                (clean_source_id, rel_path),
+            ).fetchone()
+            if loc_exists is None:
+                conn.execute(
+                    """
+                    INSERT INTO file_locations (
+                        asset_id, source_id, relative_path, absolute_path_snapshot,
+                        file_name, extension, mtime_ns, size_bytes, is_available,
+                        first_seen_at, last_seen_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?);
+                    """,
+                    (
+                        db_asset_id,
+                        clean_source_id,
+                        rel_path,
+                        remote_uri,
+                        orig_name,
+                        ext,
+                        file_size,
+                        now,
+                        now,
+                    ),
+                )
+                stats["locations_created"] += 1
+            else:
+                conn.execute(
+                    """
+                    UPDATE file_locations
+                    SET asset_id = ?, absolute_path_snapshot = ?, size_bytes = ?,
+                        is_available = 1, last_seen_at = ?
+                    WHERE id = ?;
+                    """,
+                    (db_asset_id, remote_uri, file_size, now, int(loc_exists["id"])),
+                )
+
+            # Respect user_overrides timestamp if already overridden
+            has_ts_override = False
+            if table_exists(conn, "user_overrides"):
+                ov = conn.execute(
+                    "SELECT captured_at_local, captured_at_utc FROM user_overrides WHERE asset_id = ?;",
+                    (db_asset_id,),
+                ).fetchone()
+                has_ts_override = bool(ov and (ov["captured_at_local"] or ov["captured_at_utc"]))
+
+            # Sanitize exifInfo snapshot (strip serial numbers if present)
+            safe_exif_json = json.dumps(
+                {
+                    k: v
+                    for k, v in exif.items()
+                    if "serial" not in str(k).lower()
+                },
+                ensure_ascii=False,
+            )
+
+            if is_video and video_rec is not None:
+                stats["videos_indexed"] += 1
+                if not has_ts_override:
+                    conn.execute(
+                        """
+                        INSERT INTO video_metadata (
+                            asset_id, captured_at_raw, captured_at_local, captured_at_utc,
+                            captured_at_source, timezone_status, duration_seconds,
+                            width, height, camera_make, camera_model,
+                            gps_latitude, gps_longitude, tool_name, tool_version,
+                            extracted_at, metadata_status, retryable, metadata_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        ON CONFLICT(asset_id) DO UPDATE SET
+                            captured_at_raw = excluded.captured_at_raw,
+                            captured_at_local = excluded.captured_at_local,
+                            captured_at_utc = excluded.captured_at_utc,
+                            captured_at_source = excluded.captured_at_source,
+                            timezone_status = excluded.timezone_status,
+                            duration_seconds = excluded.duration_seconds,
+                            width = excluded.width,
+                            height = excluded.height,
+                            camera_make = excluded.camera_make,
+                            camera_model = excluded.camera_model,
+                            gps_latitude = excluded.gps_latitude,
+                            gps_longitude = excluded.gps_longitude,
+                            tool_name = excluded.tool_name,
+                            tool_version = excluded.tool_version,
+                            extracted_at = excluded.extracted_at,
+                            metadata_status = excluded.metadata_status,
+                            metadata_json = excluded.metadata_json;
+                        """,
+                        (
+                            db_asset_id,
+                            video_rec.captured_at_raw,
+                            video_rec.captured_at_local,
+                            video_rec.captured_at_utc,
+                            video_rec.captured_at_source,
+                            video_rec.timezone_status,
+                            video_rec.duration_seconds,
+                            video_rec.width,
+                            video_rec.height,
+                            video_rec.camera_make,
+                            video_rec.camera_model,
+                            video_rec.gps_latitude,
+                            video_rec.gps_longitude,
+                            video_rec.tool_name,
+                            video_rec.tool_version,
+                            now,
+                            video_rec.metadata_status,
+                            safe_exif_json,
+                        ),
+                    )
+            elif photo_rec is not None:
+                stats["photos_indexed"] += 1
+                if not has_ts_override:
+                    conn.execute(
+                        """
+                        INSERT INTO photo_metadata (
+                            asset_id, captured_at_raw, captured_at_local, captured_at_utc,
+                            captured_at_source, timezone_status, camera_make, camera_model,
+                            lens_model, focal_length_mm, aperture, shutter_seconds, iso,
+                            orientation, gps_latitude, gps_longitude,
+                            tool_name, tool_version, extracted_at, metadata_status, retryable, metadata_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        ON CONFLICT(asset_id) DO UPDATE SET
+                            captured_at_raw = excluded.captured_at_raw,
+                            captured_at_local = excluded.captured_at_local,
+                            captured_at_utc = excluded.captured_at_utc,
+                            captured_at_source = excluded.captured_at_source,
+                            timezone_status = excluded.timezone_status,
+                            camera_make = excluded.camera_make,
+                            camera_model = excluded.camera_model,
+                            lens_model = excluded.lens_model,
+                            focal_length_mm = excluded.focal_length_mm,
+                            aperture = excluded.aperture,
+                            shutter_seconds = excluded.shutter_seconds,
+                            iso = excluded.iso,
+                            orientation = excluded.orientation,
+                            gps_latitude = excluded.gps_latitude,
+                            gps_longitude = excluded.gps_longitude,
+                            tool_name = excluded.tool_name,
+                            tool_version = excluded.tool_version,
+                            extracted_at = excluded.extracted_at,
+                            metadata_status = excluded.metadata_status,
+                            metadata_json = excluded.metadata_json;
+                        """,
+                        (
+                            db_asset_id,
+                            photo_rec.captured_at_raw,
+                            photo_rec.captured_at_local,
+                            photo_rec.captured_at_utc,
+                            photo_rec.captured_at_source,
+                            photo_rec.timezone_status,
+                            photo_rec.camera_make,
+                            photo_rec.camera_model,
+                            photo_rec.lens_model,
+                            photo_rec.focal_length_mm,
+                            photo_rec.aperture,
+                            photo_rec.shutter_seconds,
+                            photo_rec.iso,
+                            photo_rec.orientation,
+                            photo_rec.gps_latitude,
+                            photo_rec.gps_longitude,
+                            photo_rec.tool_name,
+                            photo_rec.tool_version,
+                            now,
+                            photo_rec.metadata_status,
+                            safe_exif_json,
+                        ),
+                    )
+
+            if table_exists(conn, "metadata_provenance"):
+                conn.execute(
+                    """
+                    INSERT INTO metadata_provenance (
+                        asset_id, source_kind, source_asset_id, field_group,
+                        captured_at_raw, captured_at_local, captured_at_utc, timezone_status,
+                        gps_latitude, gps_longitude, confidence, details_json, extracted_at
+                    )
+                    VALUES (?, ?, NULL, 'full', ?, ?, ?, ?, ?, ?, 0.95, ?, ?)
+                    ON CONFLICT(asset_id, source_kind, field_group) DO UPDATE SET
+                        captured_at_raw = excluded.captured_at_raw,
+                        captured_at_local = excluded.captured_at_local,
+                        captured_at_utc = excluded.captured_at_utc,
+                        timezone_status = excluded.timezone_status,
+                        gps_latitude = excluded.gps_latitude,
+                        gps_longitude = excluded.gps_longitude,
+                        details_json = excluded.details_json,
+                        extracted_at = excluded.extracted_at;
+                    """,
+                    (
+                        db_asset_id,
+                        "ffprobe" if is_video else "exiftool",
+                        norm_ts.raw,
+                        norm_ts.local,
+                        norm_ts.utc,
+                        norm_ts.timezone_status,
+                        gps_lat,
+                        gps_lon,
+                        json.dumps(
+                            {
+                                "via": "immich_api_metadata_only",
+                                "immich_asset_id": im_id,
+                                "host": host,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        now,
+                    ),
+                )
+
+            if tag_favorites and asset.get("isFavorite"):
+                tags_to_apply.append((db_asset_id, "Immich:Favorite", "favorite"))
+            if tag_albums:
+                for alb_name in album_map.get(im_id, []):
+                    if alb_name.strip():
+                        tags_to_apply.append((db_asset_id, f"Immich:{alb_name.strip()}", "theme"))
+
+            stats["files_processed"] += 1
+            if idx % 50 == 0:
+                conn.commit()
+            if control is not None and (idx == 1 or idx % 20 == 0 or idx == len(assets)):
+                control.emit(
+                    JobEvent(
+                        job_type="scan",
+                        job_ref_id=scan_run_id,
+                        event_type="progress",
+                        message=f"Immich metadata-only: {rel_path}",
+                        payload={
+                            "scan_run_id": scan_run_id,
+                            "source_id": clean_source_id,
+                            "current_file": rel_path,
+                            "discovered": len(assets),
+                            "hashed": 0,
+                            "metadata_parsed": stats["files_processed"],
+                            "indexed": stats["files_processed"],
+                            "skipped": 0,
+                            "failed": 0,
+                            "bytes_read": 0,
+                        },
+                    )
+                )
+
+        # Link Immich Live Photo pairs cleanly
+        if table_exists(conn, "asset_relations"):
+            for photo_im_id, vid_im_id in live_photo_links:
+                p_db = immich_id_to_db_asset_id.get(photo_im_id)
+                v_db = immich_id_to_db_asset_id.get(vid_im_id)
+                if p_db and v_db and p_db != v_db:
+                    rcur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO asset_relations (
+                            from_asset_id, to_asset_id, relation_type,
+                            detection_method, confidence, review_status,
+                            evidence_json, created_at, updated_at
+                        )
+                        VALUES (?, ?, 'live_photo_pair', 'apple_content_id', 0.98, 'proposed', ?, ?, ?);
+                        """,
+                        (
+                            p_db,
+                            v_db,
+                            json.dumps(
+                                {
+                                    "via": "immich_livePhotoVideoId",
+                                    "photo_immich_id": photo_im_id,
+                                    "video_immich_id": vid_im_id,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            now,
+                            now,
+                        ),
+                    )
+                    if rcur.rowcount > 0:
+                        stats["live_photo_relations_created"] += 1
+
+        final_status = "interrupted" if was_cancelled else "completed"
+        stats["status"] = "cancelled" if was_cancelled else "completed"
+        conn.execute(
+            """
+            UPDATE scan_runs
+            SET finished_at = ?, status = ?,
+                files_discovered = ?, files_processed = ?,
+                assets_created = ?, locations_created = ?, errors_count = ?
+            WHERE id = ?;
+            """,
+            (
+                utc_now_iso(),
+                final_status,
+                stats["files_discovered"],
+                stats["files_processed"],
+                stats["assets_created"],
+                stats["locations_created"],
+                stats["errors_count"],
+                scan_run_id,
+            ),
+        )
+        record_job_event(
+            conn,
+            job_type="scan",
+            job_ref_id=scan_run_id,
+            event_type=stats["status"],
+            message=(
+                f"Immich metadata-only sync #{scan_run_id} finished: "
+                f"{stats['files_processed']} assets indexed (0 bytes of media downloaded)"
+            ),
+            payload=stats,
+        )
+        conn.commit()
+
+    # Apply Immich Favorites & Album tags
+    for db_aid, label_name, category in tags_to_apply:
+        tag_asset(resolved_db, db_aid, label_name, category=category)
+        if category == "favorite":
+            stats["favorites_tagged"] += 1
+        else:
+            stats["album_tags_applied"] += 1
+
+    if control is not None:
+        control.emit(
+            JobEvent(
+                job_type="scan",
+                job_ref_id=scan_run_id,
+                event_type=stats["status"],
+                message=f"Immich 純 Metadata 同步完成：{stats['files_processed']} 筆（下載照片 0 B）",
+                payload=stats,
+            )
+        )
+    return stats

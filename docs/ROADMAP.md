@@ -10,7 +10,7 @@
 ## 總體狀態摘要（v1.1 GUI Core 完工狀態）
 
 - **Domain / Storage / CLI / Outputs 引擎基線**：已完成 Schema v4、安全測試、掃描／關聯／分析／四項輸出核心。
-- **Desktop GUI Core 主線（Sprint 1–4 + v1.1 規格對齊強化 + Immich 唯讀 API Staging）**：**全部完成並通過自動化驗收（81 passed + macOS `.app` 建置與啟動 smoke test 通過）** — 涵蓋 Schema v4、獨立 `spawn` Worker Process（Pause/Resume/Cancel/Checkpoints、非阻塞跨頁驗證）、PySide6 九大核心畫面、**Immich 唯讀 API 匯入器（支援 Tailscale、自簽 HTTPS、自訂 CA、Cloudflare Proxy 重試與 Access Token、愛心收藏與相簿標籤同步）**與 Apple Silicon 雙擊 `.app` 封裝；僅剩使用者本機真實素材實測待執行。
+- **Desktop GUI Core 主線（Sprint 1–4 + v1.1 規格對齊強化 + 全來源零複製純 Metadata/EXIF 與 Immich 唯讀 API）**：**全部完成並通過自動化驗收（83 passed + macOS `.app` 建置與啟動 smoke test 通過）** — 涵蓋 Schema v4、獨立 `spawn` Worker Process（Pause/Resume/Cancel/Checkpoints、非阻塞跨頁驗證）、PySide6 九大核心畫面、**全來源零複製純 Metadata/EXIF 模式（Immich 純 JSON 同步下載照片 0 B + 本機／外接／匯出資料夾免複製直接唯讀掃描，支援 Tailscale、自簽 HTTPS、自訂 CA、Cloudflare Proxy 重試與 Access Token、愛心收藏與相簿標籤同步）**與 Apple Silicon 雙擊 `.app` 封裝；僅剩使用者本機真實素材實測待執行。
 
 ---
 

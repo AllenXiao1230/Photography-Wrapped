@@ -88,3 +88,60 @@ def test_staging_gui_immich_tab_connect_preview_download_scan_and_sync_labels(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_staging_gui_immich_metadata_only_zero_download_end_to_end(
+    qapp: QApplication,
+    tmp_path: Path,
+    make_main_window: Callable[..., tuple[MainWindow, AppContext]],
+) -> None:
+    state = _make_sample_immich_state()
+    srv, base_url = start_mock_immich_server(state)
+    try:
+        win, ctx = make_main_window(in_process_workers=True, home_subdir="gui_immich_meta_only")
+        win.navigate_to("staging", {"tab": "immich"})
+        st = win.staging_page
+        assert st.source_tabs.currentIndex() == 1
+
+        st.immich_url_edit.setText(base_url)
+        st.immich_key_edit.setText(state.api_key)
+        st.immich_insecure_chk.setChecked(True)
+        st.immich_label_edit.setText("Immich_Meta_2026")
+        qapp.processEvents()
+
+        # Run ZERO-DOWNLOAD metadata-only sync directly from GUI
+        ok = st.start_immich_metadata_only_sync()
+        qapp.processEvents()
+        assert ok is True
+        assert "下載照片 0 B" in st.immich_conn_lbl.fullText()
+
+        # Assert ZERO /original downloads happened AND staging dir has zero downloaded files!
+        assert not any(path.endswith("/original") for _, path in state.methods_seen)
+        assert not ctx.paths.staging_path.exists()
+
+        # Dashboard, Sources, Library, and Insights all reflect the 3 metadata-only assets!
+        win.navigate_to("dashboard")
+        qapp.processEvents()
+        assert win.dashboard_page.kpi_unique.value_lbl.text() == "3"
+
+        win.navigate_to("sources")
+        qapp.processEvents()
+        assert win.sources_page.table.rowCount() == 1
+
+        win.navigate_to("library")
+        qapp.processEvents()
+        assert len(win.library_page._items) == 3
+
+        # Also test Local Tab's zero-copy "免複製直接唯讀掃描" button
+        local_dir = tmp_path / "direct_local"
+        local_dir.mkdir()
+        win.navigate_to("staging", {"tab": "local"})
+        st.source_dir_edit.setText(str(local_dir))
+        st.label_combo.setCurrentText("DirectLocal")
+        sid = st.register_local_folder_direct_scan()
+        qapp.processEvents()
+        assert sid == "direct-directlocal"
+        assert win.current_page_key() == "scanner"
+    finally:
+        srv.shutdown()
+        srv.server_close()

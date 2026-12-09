@@ -14,11 +14,15 @@ from typing import Any
 
 import pytest
 
+from photography_wrapped.exports.pdf_report import generate_pdf_report
+from photography_wrapped.exports.report_data import build_annual_analytics_snapshot
 from photography_wrapped.ingestion.immich_client import (
     ImmichClientError,
     ImmichConnectionConfig,
 )
+from photography_wrapped.review.corrections import set_user_override
 from photography_wrapped.review.labels import get_asset_labels
+from photography_wrapped.scanner.relations import list_relations
 from photography_wrapped.scanner.scanner import scan_source
 from photography_wrapped.services.immich_service import (
     apply_immich_labels_for_batch,
@@ -27,8 +31,10 @@ from photography_wrapped.services.immich_service import (
     load_immich_config,
     preview_immich_import,
     save_immich_config,
+    sync_immich_metadata_only,
     test_immich_connection,
 )
+from photography_wrapped.web.wrapped_builder import export_web_wrapped
 from photography_wrapped.services.sources_service import add_or_update_source, get_source_config
 from photography_wrapped.workers.job_control import JobController, JobEvent
 from tests.conftest import make_jpeg_with_exif
@@ -372,6 +378,114 @@ def test_immich_staging_preview_cloudflare_524_retry_pause_resume_collision_and_
         }
         assert "Immich:Favorite" in all_labels
         assert "Immich:京都 2026" in all_labels
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_immich_metadata_only_zero_media_download_full_analytics_and_outputs(
+    tmp_path: Path, temp_db_path: Path
+) -> None:
+    import base64
+
+    p1 = {
+        "id": "im-photo-1",
+        "type": "IMAGE",
+        "checksum": base64.b64encode(bytes.fromhex("11" * 20)).decode("ascii"),
+        "originalFileName": "DSCF9001.RAF",
+        "localDateTime": "2026-04-12T10:20:00+08:00",
+        "isFavorite": True,
+        "livePhotoVideoId": "im-vid-1",
+        "exifInfo": {
+            "make": "FUJIFILM",
+            "model": "X-M5",
+            "lensModel": "XF23mmF2 R WR",
+            "focalLength": 23.0,
+            "fNumber": 2.0,
+            "exposureTime": "1/250",
+            "iso": 400,
+            "exifImageWidth": 6240,
+            "exifImageHeight": 4160,
+            "fileSizeInByte": 32_000_000,
+            "dateTimeOriginal": "2026-04-12T10:20:00+08:00",
+            "latitude": 25.0330,
+            "longitude": 121.5654,
+        },
+    }
+    v1 = {
+        "id": "im-vid-1",
+        "type": "VIDEO",
+        "checksum": base64.b64encode(bytes.fromhex("22" * 20)).decode("ascii"),
+        "originalFileName": "IMG_9001.MOV",
+        "localDateTime": "2026-04-12T10:20:00+08:00",
+        "duration": "0:00:03.250",
+        "isFavorite": False,
+        "exifInfo": {
+            "make": "Apple",
+            "model": "iPhone 16 Pro",
+            "exifImageWidth": 3840,
+            "exifImageHeight": 2160,
+            "fileSizeInByte": 18_000_000,
+            "dateTimeOriginal": "2026-04-12T10:20:00+08:00",
+        },
+    }
+    state = _MockImmichState(
+        assets={"im-photo-1": (p1, b"NEVER-DOWNLOADED"), "im-vid-1": (v1, b"NEVER-DOWNLOADED")},
+        albums={"alb-spring": {"id": "alb-spring", "albumName": "春遊", "assets": [p1]}},
+    )
+    srv, base_url = start_mock_immich_server(state)
+    try:
+        cfg = ImmichConnectionConfig(base_url=base_url, api_key=state.api_key)
+        res = sync_immich_metadata_only(temp_db_path, cfg, source_id="immich-2026", year=2026)
+
+        # CRITICAL: ZERO /original requests hit Immich server & 0 media bytes downloaded!
+        assert res["mode"] == "metadata_only"
+        assert res["media_bytes_downloaded"] == 0
+        assert res["files_processed"] == 2
+        assert res["photos_indexed"] == 1
+        assert res["videos_indexed"] == 1
+        assert res["favorites_tagged"] == 1
+        assert res["album_tags_applied"] == 1
+        assert res["live_photo_relations_created"] == 1
+        assert not any(path.endswith("/original") for _, path in state.methods_seen)
+
+        # Full analytics snapshot works 100% from metadata-only DB
+        snap = build_annual_analytics_snapshot(temp_db_path, year=2026)
+        assert snap["overview"]["unique_assets"] == 2
+        assert snap["equipment"]["cameras"][0]["camera_model"] == "X-M5"
+        assert snap["equipment"]["lenses"][0]["lens_model"] == "XF23mmF2 R WR"
+        assert snap["equipment"]["videos"]["total_duration_seconds"] == 3.25
+        assert snap["locations"]["clusters_count"] == 1
+
+        # Live Photo relation recorded
+        rels = list_relations(temp_db_path)
+        assert any(r["relation_type"] == "live_photo_pair" for r in rels)
+
+        # Web Wrapped & A4 PDF Report both succeed cleanly with ZERO local media files!
+        web_res = export_web_wrapped(temp_db_path, tmp_path / "web_meta_only", year=2026)
+        assert Path(web_res["index_path"]).is_file()
+        pdf_res = generate_pdf_report(temp_db_path, tmp_path / "report_meta_only.pdf", year=2026)
+        assert Path(pdf_res["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+        # Re-sync is idempotent and preserves manual user override
+        from photography_wrapped.db import connect_db
+
+        with connect_db(temp_db_path, read_only=True) as conn:
+            photo_aid = int(
+                conn.execute("SELECT id FROM media_assets WHERE media_type = 'photo';").fetchone()[0]
+            )
+        set_user_override(
+            temp_db_path, photo_aid, asset_role="edited_export", edit_status="edited", reason="user lock"
+        )
+        res2 = sync_immich_metadata_only(temp_db_path, cfg, source_id="immich-2026", year=2026)
+        assert res2["assets_created"] == 0
+        with connect_db(temp_db_path, read_only=True) as conn:
+            row = conn.execute(
+                "SELECT asset_role, classification_method FROM media_assets WHERE id = ?;",
+                (photo_aid,),
+            ).fetchone()
+        assert row["asset_role"] == "edited_export"
+        assert row["classification_method"] == "user"
     finally:
         srv.shutdown()
         srv.server_close()

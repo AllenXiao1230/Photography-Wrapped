@@ -57,7 +57,10 @@ from photography_wrapped.services.staging_service import (
     list_staging_batches,
     preview_staging_import,
 )
-from photography_wrapped.workers.immich_worker import run_immich_staging_worker
+from photography_wrapped.workers.immich_worker import (
+    run_immich_metadata_sync_worker,
+    run_immich_staging_worker,
+)
 from photography_wrapped.workers.job_control import JobEvent
 from photography_wrapped.workers.staging_worker import run_staging_worker
 
@@ -84,7 +87,7 @@ class StagingPage(QWidget):
         lay.addWidget(title)
 
         banner = QLabel(
-            "僅限複製（Copy-Only）：絕不搬移或刪除您的原始 iPhone 匯出、Google Takeout 或 Immich 伺服器照片；同名異檔絕不覆蓋。"
+            "節省硬碟空間優先：所有來源皆建議採「純 Metadata / EXIF 唯讀索引」（不複製、不下載照片本體）；本頁亦保留選用之 Copy-Only 暫存複製。"
         )
         banner.setObjectName("ReadOnlyBanner")
         lay.addWidget(banner)
@@ -230,14 +233,17 @@ class StagingPage(QWidget):
         self.verify_sha_chk.setChecked(True)
         self.preview_btn = QPushButton("1. 唯讀預覽 (Preview)")
         self.preview_btn.clicked.connect(self.run_preview)
-        self.copy_btn = QPushButton("2. 開始複製至 Staging (Copy to Staging)")
-        self.copy_btn.setObjectName("PrimaryButton")
+        self.local_direct_scan_btn = QPushButton("免複製直接唯讀掃描（省空間）→")
+        self.local_direct_scan_btn.setObjectName("PrimaryButton")
+        self.local_direct_scan_btn.clicked.connect(self.register_local_folder_direct_scan)
+        self.copy_btn = QPushButton("2. 複製至 Staging（選用）")
         self.copy_btn.setEnabled(False)
         self.copy_btn.clicked.connect(self.start_copy_to_staging)
 
         row2.addWidget(self.label_combo)
         row2.addWidget(self.verify_sha_chk)
         row2.addStretch(1)
+        row2.addWidget(self.local_direct_scan_btn)
         row2.addWidget(self.preview_btn)
         row2.addWidget(self.copy_btn)
         s1_lay.addLayout(row2)
@@ -332,13 +338,19 @@ class StagingPage(QWidget):
         self.immich_label_edit.setMaximumWidth(120)
         flt_row.addWidget(self.immich_label_edit)
 
-        self.immich_preview_btn = QPushButton("1. 唯讀預覽 Immich")
+        self.immich_preview_btn = QPushButton("1. 唯讀預覽")
         self.immich_preview_btn.clicked.connect(self.run_immich_preview)
-        self.immich_copy_btn = QPushButton("2. 開始從 Immich 下載至 Staging")
-        self.immich_copy_btn.setObjectName("PrimaryButton")
+        self.immich_meta_sync_btn = QPushButton("2. 僅同步 Metadata/EXIF（不下載照片）")
+        self.immich_meta_sync_btn.setObjectName("PrimaryButton")
+        self.immich_meta_sync_btn.setToolTip(
+            "只從 Immich API 讀取 EXIF、拍攝時間、相機鏡頭、相簿與收藏寫入 SQLite，下載照片本體為 0 bytes！"
+        )
+        self.immich_meta_sync_btn.clicked.connect(self.start_immich_metadata_only_sync)
+        self.immich_copy_btn = QPushButton("下載原檔至 Staging（選用）")
         self.immich_copy_btn.setEnabled(False)
         self.immich_copy_btn.clicked.connect(self.start_immich_copy_to_staging)
         flt_row.addWidget(self.immich_preview_btn)
+        flt_row.addWidget(self.immich_meta_sync_btn)
         flt_row.addWidget(self.immich_copy_btn)
         grid.addLayout(flt_row, 3, 0, 1, 7)
 
@@ -434,6 +446,64 @@ class StagingPage(QWidget):
         )
         self.immich_copy_btn.setEnabled(preview["files_total"] > 0 and not self.ctx.worker.is_busy())
         return preview
+
+    def start_immich_metadata_only_sync(self) -> bool:
+        """Zero-copy metadata & EXIF sync directly from Immich API into SQLite (0 media bytes downloaded)."""
+        if self.ctx.worker.is_busy():
+            QMessageBox.information(self, "背景任務執行中", "請先等待目前任務結束或取消。")
+            return False
+        try:
+            cfg = self.current_immich_config()
+            cfg.normalized_api_base()
+            if not cfg.api_key:
+                raise ImmichClientError("請先輸入 Immich 唯讀 API Key。")
+            save_immich_config(self._immich_config_path(), cfg)
+        except ImmichClientError as exc:
+            self.immich_conn_lbl.setText(f"無法啟動同步：{exc}")
+            return False
+
+        year_val = self.immich_year_spin.value()
+        year = year_val if year_val > 0 else None
+        raw_lbl = self.immich_label_edit.text().strip() or f"immich-{year or 'all'}"
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_lbl.lower()).strip("-") or "immich-meta"
+        self.ctx.worker.start_job(
+            job_type="scan",
+            title=f"Immich 純 Metadata/EXIF 同步（不下載照片：{raw_lbl}）",
+            target=run_immich_metadata_sync_worker,
+            args=(str(self.ctx.paths.db_path), cfg.to_worker_dict()),
+            kwargs={
+                "source_id": slug,
+                "source_name": f"Immich Metadata - {raw_lbl}",
+                "year": year,
+                "album_id": self.immich_album_combo.currentData() or None,
+                "favorites_only": self.immich_fav_only_chk.isChecked(),
+                "include_videos": self.immich_videos_chk.isChecked(),
+                "tag_favorites": self.immich_tags_chk.isChecked(),
+                "tag_albums": self.immich_tags_chk.isChecked(),
+            },
+        )
+        return True
+
+    def register_local_folder_direct_scan(self) -> str | None:
+        """Register local export folder directly as read-only source without copying any media files."""
+        src = self.source_dir_edit.text().strip()
+        label = self.label_combo.currentText().strip() or "local-media"
+        if not src:
+            QMessageBox.warning(self, "尚未選擇資料夾", "請先選擇要唯讀掃描的本機或外接資料夾。")
+            return None
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", label.lower()).strip("-") or "local-media"
+        src_id = f"direct-{slug}"
+        add_or_update_source(
+            self.ctx.paths.db_path,
+            source_id=src_id,
+            name=f"{label}（免複製唯讀）",
+            source_type="local_folder",
+            path=src,
+            sources_config_path=self.ctx.paths.sources_config_path,
+        )
+        self.ctx.worker.data_changed.emit("sources")
+        self.ctx.navigate_to("scanner", {"select_source_id": src_id})
+        return src_id
 
     def start_immich_copy_to_staging(self) -> int | None:
         if self.ctx.worker.is_busy():
@@ -580,17 +650,26 @@ class StagingPage(QWidget):
     # ------------------------------------------------------------------
     def _on_job_started(self, _jid: str, job_type: str, title: str) -> None:
         is_stage = job_type == "import_staging"
-        self.pause_btn.setEnabled(is_stage)
-        self.cancel_btn.setEnabled(is_stage)
+        self.pause_btn.setEnabled(is_stage or job_type == "scan")
+        self.cancel_btn.setEnabled(is_stage or job_type == "scan")
         self.copy_btn.setEnabled(False)
         self.immich_copy_btn.setEnabled(False)
-        if is_stage:
+        self.immich_meta_sync_btn.setEnabled(False)
+        if is_stage or "Immich" in title:
             self.current_file_lbl.setText(title)
 
     def _on_job_event(self, ev: JobEvent) -> None:
+        p = ev.payload or {}
+        if ev.job_type == "scan" and ev.event_type == "progress" and "Immich metadata-only" in ev.message:
+            idx = int(p.get("indexed", 0))
+            disc = max(1, int(p.get("discovered", 1)))
+            self.progress_bar.setRange(0, disc)
+            self.progress_bar.setValue(min(idx, disc))
+            self.current_file_lbl.setText(f"純 Metadata 同步中（0 B 媒體下載）：{p.get('current_file', '')}")
+            self.metrics_lbl.setText(f"已寫入 SQLite Metadata：{idx}/{disc} 筆 ｜ 下載照片本體：0 B")
+            return
         if ev.job_type != "import_staging":
             return
-        p = ev.payload or {}
         if ev.event_type == "progress":
             done = int(p.get("files_done", 0))
             total = max(1, int(p.get("files_total", 1)))
@@ -609,10 +688,32 @@ class StagingPage(QWidget):
     def _on_job_finished(self, _jid: str, job_type: str, result: Any, error: Any) -> None:
         self.pause_btn.setEnabled(False)
         self.cancel_btn.setEnabled(False)
+        self.immich_meta_sync_btn.setEnabled(True)
         if self._last_preview and self._last_preview.get("files_total", 0) > 0:
             self.copy_btn.setEnabled(True)
         if self._last_immich_preview and self._last_immich_preview.get("files_total", 0) > 0:
             self.immich_copy_btn.setEnabled(True)
+        if isinstance(result, dict) and result.get("mode") == "metadata_only":
+            if error:
+                first_err = str(error).splitlines()[0]
+                self.current_file_lbl.setText(f"純 Metadata 同步錯誤：{first_err}")
+                self.immich_conn_lbl.setText(f"純 Metadata 同步錯誤：{first_err}")
+            else:
+                msg = (
+                    f"Immich 純 Metadata 同步完成（下載照片 0 B）："
+                    f"共索引 {result.get('files_processed', 0)} 筆"
+                    f"（相片 {result.get('photos_indexed', 0)} / 影片 {result.get('videos_indexed', 0)} / "
+                    f"收藏 {result.get('favorites_tagged', 0)} / 相簿標籤 {result.get('album_tags_applied', 0)}）"
+                )
+                self.current_file_lbl.setText(msg)
+                self.immich_conn_lbl.setText(msg)
+            return
+        if job_type == "scan" and error:
+            first_err = str(error).splitlines()[0]
+            self.current_file_lbl.setText(f"同步 / 掃描錯誤：{first_err}")
+            if self.source_tabs.currentIndex() == 1:
+                self.immich_conn_lbl.setText(f"純 Metadata 同步錯誤：{first_err}")
+            return
         if job_type != "import_staging":
             return
         if error:
@@ -622,6 +723,13 @@ class StagingPage(QWidget):
                 f"批次 #{result.get('id')} 結束：{result.get('status')}（已複製 {result.get('files_copied', 0)} 檔）"
             )
         self.refresh_batches()
+
+    def apply_params(self, params: dict[str, Any]) -> None:
+        self.refresh()
+        if params.get("tab") == "immich":
+            self.source_tabs.setCurrentIndex(1)
+        elif params.get("tab") == "local":
+            self.source_tabs.setCurrentIndex(0)
 
     def refresh(self) -> None:
         self.refresh_batches()

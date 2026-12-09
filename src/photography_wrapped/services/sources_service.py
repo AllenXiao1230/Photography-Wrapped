@@ -71,6 +71,16 @@ def validate_source_readonly(path_str: str) -> dict[str, Any]:
         "warnings": [],
     }
 
+    if path_str.startswith(("immich://", "http://", "https://")):
+        result["available"] = True
+        result["readable"] = True
+        result["offline"] = False
+        result["remote_metadata_only"] = True
+        result["read_only_notice"] = (
+            "遠端純 Metadata 來源（Immich API）：僅擷取 EXIF 與資訊，絕不下載或修改伺服器原檔"
+        )
+        return result
+
     if is_placeholder:
         result["warnings"].append("路徑仍為範例 placeholder，請選擇實際資料夾。")
         return result

@@ -503,7 +503,10 @@ def export_collection_photos(
     dest_dir = Path(output_dir).expanduser().resolve()
     with connect_db(resolved_db, read_only=True) as conn:
         for src_row in conn.execute("SELECT configured_path FROM sources;").fetchall():
-            src_real = Path(src_row["configured_path"]).expanduser().resolve()
+            raw_p = str(src_row["configured_path"])
+            if raw_p.startswith(("immich://", "http://", "https://")):
+                continue
+            src_real = Path(raw_p).expanduser().resolve()
             if dest_dir == src_real or dest_dir.is_relative_to(src_real):
                 raise ValueError(
                     "Export destination cannot equal or reside inside a read-only source directory."

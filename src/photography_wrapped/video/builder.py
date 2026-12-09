@@ -302,7 +302,10 @@ def render_annual_video(
     # Protect source directories from accidental output overlap
     with connect_db(resolved_db, read_only=True) as conn:
         for src_row in conn.execute("SELECT configured_path FROM sources;").fetchall():
-            src_real = Path(src_row["configured_path"]).expanduser().resolve()
+            raw_p = str(src_row["configured_path"])
+            if raw_p.startswith(("immich://", "http://", "https://")):
+                continue
+            src_real = Path(raw_p).expanduser().resolve()
             if out_mp4.parent == src_real or out_mp4.parent.is_relative_to(src_real):
                 raise ValueError("Video output path cannot reside inside a read-only source directory.")
 

@@ -167,7 +167,10 @@ def clear_app_thumbnail_cache(
     with connect_db(resolved_db, read_only=False) as conn:
         if table_exists(conn, "sources"):
             for srow in conn.execute("SELECT configured_path FROM sources;").fetchall():
-                src_real = Path(srow["configured_path"]).expanduser().resolve()
+                raw_p = str(srow["configured_path"])
+                if raw_p.startswith(("immich://", "http://", "https://")):
+                    continue
+                src_real = Path(raw_p).expanduser().resolve()
                 if (
                     resolved_cache == src_real
                     or resolved_cache.is_relative_to(src_real)

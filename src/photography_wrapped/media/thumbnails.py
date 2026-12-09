@@ -227,6 +227,7 @@ def generate_asset_thumbnail(
         src_paths = [
             Path(r["configured_path"])
             for r in conn.execute("SELECT configured_path FROM sources;").fetchall()
+            if not str(r["configured_path"]).startswith(("immich://", "http://", "https://"))
         ]
         asset = conn.execute(
             "SELECT id, sha256, media_type, file_format FROM media_assets WHERE id = ?;",

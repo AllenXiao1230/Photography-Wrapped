@@ -50,6 +50,7 @@ from photography_wrapped.services.immich_service import (
     create_immich_staging_batch,
     execute_immich_staging_batch,
     preview_immich_import,
+    sync_immich_metadata_only,
     test_immich_connection,
 )
 from photography_wrapped.logging_config import configure_logging, sanitize_path_for_log
@@ -1347,6 +1348,54 @@ def _cmd_immich_import(args: argparse.Namespace) -> int:
     return 0 if res["status"] == "completed" else 2
 
 
+def _cmd_immich_sync_metadata(args: argparse.Namespace) -> int:
+    cfg_app = _load_effective_config(args)
+    im_cfg = _immich_cfg_from_args(args)
+    eff_year = args.year if args.year and args.year > 0 else None
+    if args.dry_run:
+        prev = preview_immich_import(
+            im_cfg,
+            cfg_app.staging_path,
+            label=args.source_id,
+            year=eff_year,
+            album_id=args.album_id,
+            favorites_only=bool(args.favorites_only),
+            include_videos=not bool(args.photos_only),
+            include_album_tags=not bool(args.no_albums),
+        )
+        if args.json:
+            print(json.dumps(prev, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Immich metadata-only dry-run ({prev['source_root']}): "
+                f"total={prev['files_total']} (photos={prev['photos_count']}, videos={prev['videos_count']}, "
+                f"favorites={prev['favorites_count']}, media_bytes_to_download=0)"
+            )
+        return 0
+
+    res = sync_immich_metadata_only(
+        cfg_app.database_path,
+        im_cfg,
+        source_id=args.source_id,
+        source_name=args.source_name,
+        year=eff_year,
+        album_id=args.album_id,
+        favorites_only=bool(args.favorites_only),
+        include_videos=not bool(args.photos_only),
+        tag_favorites=not bool(args.no_favorites),
+        tag_albums=not bool(args.no_albums),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Immich metadata-only sync #{res['scan_run_id']} completed (0 bytes media downloaded): "
+            f"indexed={res['files_processed']} (photos={res['photos_indexed']}, videos={res['videos_indexed']}, "
+            f"favorites={res['favorites_tagged']}, album_tags={res['album_tags_applied']})"
+        )
+    return 0
+
+
 def _cmd_immich_sync_labels(args: argparse.Namespace) -> int:
     cfg_app = _load_effective_config(args)
     res = apply_immich_labels_for_batch(
@@ -1710,6 +1759,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_im_imp.add_argument("--dry-run", action="store_true", help="Read-only preview without downloading")
     p_im_imp.add_argument("--json", action="store_true")
     p_im_imp.set_defaults(func=_cmd_immich_import)
+
+    p_im_meta = imm_sub.add_parser(
+        "sync-metadata",
+        help="Zero-copy read-only metadata & EXIF sync directly from Immich into SQLite (downloads 0 media bytes)",
+    )
+    _add_immich_conn_args(p_im_meta)
+    p_im_meta.add_argument("--source-id", default="immich-2026", help="Source ID recorded in SQLite")
+    p_im_meta.add_argument("--source-name", help="Display name recorded in SQLite")
+    p_im_meta.add_argument("--year", type=int, default=2026, help="Filter assets by year (0 for all)")
+    p_im_meta.add_argument("--album-id", help="Optional single Immich album ID")
+    p_im_meta.add_argument("--favorites-only", action="store_true")
+    p_im_meta.add_argument("--photos-only", action="store_true")
+    p_im_meta.add_argument("--no-favorites", action="store_true")
+    p_im_meta.add_argument("--no-albums", action="store_true")
+    p_im_meta.add_argument("--dry-run", action="store_true")
+    p_im_meta.add_argument("--json", action="store_true")
+    p_im_meta.set_defaults(func=_cmd_immich_sync_metadata)
 
     p_im_lbl = imm_sub.add_parser("sync-labels", help="Apply Immich Favorites & Album names to scanned assets")
     p_im_lbl.add_argument("batch_id", type=int, help="Immich staging batch ID")

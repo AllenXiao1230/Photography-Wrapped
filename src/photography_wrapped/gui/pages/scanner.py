@@ -265,22 +265,31 @@ class ScannerPage(QWidget):
 
         for row_idx, s in enumerate(self._sources):
             val = s.get("validation") or {}
-            online = bool(val.get("available") and val.get("readable"))
+            is_remote = bool(val.get("remote_metadata_only"))
+            online = bool(val.get("available") and val.get("readable") and not is_remote)
             chk = QTableWidgetItem()
-            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            should_check = (
-                (s["id"] in prev_checked)
-                if prev_checked
-                else (bool(s["enabled"]) and online)
-            )
-            chk.setCheckState(Qt.CheckState.Checked if should_check else Qt.CheckState.Unchecked)
+            if is_remote:
+                chk.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                chk.setCheckState(Qt.CheckState.Unchecked)
+            else:
+                chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                should_check = (
+                    (s["id"] in prev_checked)
+                    if prev_checked
+                    else (bool(s["enabled"]) and online)
+                )
+                chk.setCheckState(Qt.CheckState.Checked if should_check else Qt.CheckState.Unchecked)
             self.source_table.setItem(row_idx, 0, chk)
             self.source_table.setItem(row_idx, 1, QTableWidgetItem(str(s["id"])))
             self.source_table.setItem(row_idx, 2, QTableWidgetItem(str(s["name"])))
             st_txt = (
-                "已停用"
-                if not s["enabled"]
-                else ("離線 Offline" if val.get("offline") else ("在線可讀" if online else "需檢查權限"))
+                "遠端純 Metadata（於 Immich 分頁同步）"
+                if is_remote
+                else (
+                    "已停用"
+                    if not s["enabled"]
+                    else ("離線 Offline" if val.get("offline") else ("在線可讀" if online else "需檢查權限"))
+                )
             )
             self.source_table.setItem(row_idx, 3, QTableWidgetItem(st_txt))
             cp = s.get("paused_checkpoint")

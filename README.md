@@ -10,8 +10,11 @@
 
 - **原始素材一律唯讀**：Scanner 絕不修改、改名、移動、刪除原始照片／影片，也不在來源目錄建立任何縮圖、lock 或 sidecar 檔。
 - **不跟隨符號連結（symlink）**：`follow_symlinks` 強制為 `false`，防止目錄越界掃描或迴圈。
+- **全來源零複製純 Metadata / EXIF 模式（省空間預設）**：
+  - **Immich 伺服器（Tailscale / 自簽 HTTPS / Cloudflare）**：直接以純 JSON API 拉取完整 EXIF／Metadata、愛心收藏、相簿標籤與 Live Photo 關聯寫入 SQLite，**下載照片與影片本體 0 B**。
+  - **本機／SD 卡／外接硬碟／iPhone／Google Takeout 資料夾**：直接登錄為唯讀來源原地掃描，不複製任何照片或影片副本；僅在使用者明確需要本機暫存備份時，才使用可選的 Copy-only Staging。
 - **不自動刪除重複檔**：SHA-256 精確去重僅用來區分「唯一素材數（`unique_assets`）」與「實體檔案數（`physical_files`）」。
-- **Copy-only staging 匯入**：iPhone 與 Google Takeout 一律複製至 staging，保留來源不變；同名不同 hash 觸發 collision 錯誤且絕不覆蓋。
+- **Copy-only staging 匯入（可選）**：僅於需要離線副本或影片輸出時才將來源複製至 staging，保留來源不變；同名不同 hash 觸發 collision 錯誤且絕不覆蓋。
 - **外接磁碟未掛載保護**：來源不存在或不可讀時記錄 `source_unavailable`，絕不清空既有資料庫紀錄。
 - **保守分類原則**：未確認來源或編輯狀態的 JPEG 一律保留為 `jpeg_unclassified`，人工分類（`classification_method='user'`）絕不被後續掃描覆蓋。
 - **隱私預設關閉**：CSV／JSON 匯出預設排除精確 GPS 座標、相機序號（`SerialNumber`）與本機完整絕對路徑；不自動上傳照片或呼叫外部服務。
@@ -90,23 +93,36 @@ cp config/sources.example.json config/sources.json
 - 確認路徑無誤後才將該來源的 `"enabled"` 設為 `true`。
 - 維持 `"read_only": true` 與 `"follow_symlinks": false`（系統亦會強制驗證）。
 
-### 3. 匯入 iPhone / Google Takeout / Immich 伺服器至 Staging（Copy-only）
+### 3. 全來源「零複製純 Metadata / EXIF」同步（預設推薦，最省空間）
+
+不需複製任何照片或影片本體即可取得所有 EXIF／Metadata 與完整年度統計：
 
 ```bash
-# 本機匯出資料夾（iPhone / Google Takeout）
+# A. 自架 Immich 伺服器（支援 Tailscale、自簽 HTTPS 與 Cloudflare Proxy / Access；100% 唯讀）
+#    僅拉取純 JSON Metadata / EXIF、收藏與相簿標籤，下載照片本體 0 B！
+export IMMICH_API_KEY="your-readonly-api-key"
+photo-wrapped immich test --url "https://immich.your-domain.com" --insecure
+photo-wrapped immich sync-metadata --url "https://immich.your-domain.com" --year 2026 --source-id immich-2026 --insecure
+
+# B. 本機／外接硬碟／SD 卡／iPhone 匯出／Google Takeout 資料夾：
+#    於桌面 App 的 Sources 頁或 Import Staging → 本機分頁點擊「免複製直接唯讀掃描（省空間）」，
+#    或直接寫入 config/sources.json 後執行 photo-wrapped scan，完全不複製原始照片！
+```
+
+> 桌面 App 內的 **Import Staging → Immich 伺服器唯讀匯入** 分頁預設主按鈕為 **「2. 僅同步 Metadata/EXIF（不下載照片）」**（含自簽憑證開關、自訂 CA `.pem`、Cloudflare Access Service Token、相簿與年份篩選）；本機分頁亦提供 **「免複製直接唯讀掃描（省空間）→」**。
+
+#### （可選）僅在需要下載本機原圖副本（例如要輸出年度影片或精選相片副本）時使用 Copy-only Staging：
+
+```bash
+# 本機匯出資料夾複製至 staging
 photo-wrapped import-folder "/path/to/iphone-export" --label iPhone
 photo-wrapped import-folder "/path/to/google-takeout" --label GooglePhotos
 
-# 自架 Immich 伺服器（支援 Tailscale、自簽 HTTPS 與 Cloudflare Proxy / Access；100% 唯讀）
-export IMMICH_API_KEY="your-readonly-api-key"
-photo-wrapped immich test --url "https://immich.your-domain.com" --insecure
+# Immich 原圖下載至 staging（可選，會佔用磁碟空間）
 photo-wrapped immich import --url "https://immich.your-domain.com" --year 2026 --label Immich_2026 --insecure --dry-run
 photo-wrapped immich import --url "https://immich.your-domain.com" --year 2026 --label Immich_2026 --insecure
-# 掃描完成後同步 Immich 愛心收藏與相簿名稱成為本機標籤
 photo-wrapped immich sync-labels <batch_id>
 ```
-
-> 桌面 App 內的 **Import Staging → Immich 伺服器唯讀匯入** 分頁亦提供完整圖形介面（含自簽憑證開關、自訂 CA `.pem`、Cloudflare Access Service Token、相簿篩選、斷點續傳與一鍵同步收藏／相簿標籤）。
 
 可先加 `--dry-run` 預覽；匯入後會於 staging 目錄產生 `import_manifest_*.json`（Scanner 會自動排除 manifest 本身）。
 
