@@ -105,6 +105,21 @@ class BackgroundJobHandle:
             return True
         except queue.Empty:
             if self._process is not None and not self._process.is_alive():
+                # Guard against multiprocessing.Queue feeder-thread race on macOS `spawn`:
+                # child may exit a few milliseconds before the OS pipe delivers result_queue bytes.
+                self._process.join(timeout=1.0)
+                try:
+                    status, payload = self._result_queue.get(timeout=0.5)
+                    self.finished = True
+                    if status == "ok":
+                        self.result = payload
+                        self.info.state = "completed"
+                    else:
+                        self.error = str(payload)
+                        self.info.state = "failed"
+                    return True
+                except queue.Empty:
+                    pass
                 self.finished = True
                 if self._process.exitcode not in (0, None):
                     self.error = f"Worker exited unexpectedly (code={self._process.exitcode})"

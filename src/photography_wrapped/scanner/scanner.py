@@ -572,6 +572,116 @@ def _upsert_scan_checkpoint(
     )
 
 
+def _bfs_path_key(rel_path: str) -> tuple[int, tuple[str, ...]]:
+    """Return a strictly monotonic comparison key matching `iter_discovered_files` BFS order.
+
+    `iter_discovered_files` traverses directories breadth-first with entries sorted by name
+    at every directory level, so every yielded relative_path has a strictly increasing
+    `(depth, path_parts)` key — unlike plain lexicographical string comparison where
+    `'sub/a.jpg' < 'z_root.jpg'` even though `'z_root.jpg'` is visited first.
+    """
+    parts = tuple(rel_path.split("/"))
+    return (len(parts), parts)
+
+
+def _supersede_paused_checkpoints(
+    conn: sqlite3.Connection,
+    source_id: str,
+    *,
+    keep_scan_run_id: int | None = None,
+    new_state: str = "cancelled",
+) -> int:
+    """Clear stale `paused` checkpoints for a source when superseded by a newer scan."""
+    if not table_exists(conn, "scan_checkpoints"):
+        return 0
+    now = utc_now_iso()
+    if keep_scan_run_id is not None:
+        rows = conn.execute(
+            """
+            SELECT scan_run_id FROM scan_checkpoints
+            WHERE source_id = ? AND state = 'paused' AND scan_run_id != ?;
+            """,
+            (source_id, keep_scan_run_id),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT scan_run_id FROM scan_checkpoints WHERE source_id = ? AND state = 'paused';",
+            (source_id,),
+        ).fetchall()
+    stale_ids = [int(r["scan_run_id"]) for r in rows]
+    for old_id in stale_ids:
+        conn.execute(
+            "UPDATE scan_checkpoints SET state = ?, updated_at = ? WHERE scan_run_id = ?;",
+            (new_state, now, old_id),
+        )
+        _update_scan_control_state(conn, old_id, "cancelled" if new_state == "cancelled" else "normal")
+        conn.execute(
+            "UPDATE scan_runs SET finished_at = COALESCE(finished_at, ?) WHERE id = ?;",
+            (now, old_id),
+        )
+    return len(stale_ids)
+
+
+def create_paused_scan_checkpoint(
+    db_path: Path,
+    source: SourceConfig,
+    *,
+    verify_hashes: bool = False,
+    retry_errors: bool = False,
+) -> ScanRunSummary:
+    """Create a pending `paused` scan checkpoint for an unstarted source in a multi-source batch."""
+    resolved_db = Path(db_path).expanduser()
+    if not resolved_db.exists() or resolved_db.stat().st_size == 0:
+        apply_migrations(resolved_db, backup_before_migration=False)
+    now = utc_now_iso()
+    config_snapshot = {
+        "source_id": source.id,
+        "source_type": source.source_type,
+        "include_hidden": source.include_hidden,
+        "follow_symlinks": source.follow_symlinks,
+        "verify_hashes": verify_hashes,
+        "retry_errors": retry_errors,
+        "queued_on_pause": True,
+    }
+    with connect_db(resolved_db, read_only=False) as conn:
+        upsert_source(conn, source, now=now)
+        _supersede_paused_checkpoints(conn, source.id, new_state="cancelled")
+        cur = conn.execute(
+            """
+            INSERT INTO scan_runs (
+                source_id, started_at, finished_at, status,
+                files_discovered, files_processed, assets_created, locations_created,
+                errors_count, scanner_version, config_snapshot_json
+            )
+            VALUES (?, ?, NULL, 'interrupted', 0, 0, 0, 0, 0, ?, ?);
+            """,
+            (source.id, now, __version__, json.dumps(config_snapshot, ensure_ascii=False)),
+        )
+        scan_run_id = int(cur.lastrowid)
+        _update_scan_control_state(conn, scan_run_id, "paused")
+        _upsert_scan_checkpoint(
+            conn,
+            scan_run_id=scan_run_id,
+            source_id=source.id,
+            state="paused",
+            last_relative_path=None,
+            files_discovered=0,
+            files_processed=0,
+            bytes_read=0,
+            verify_hashes=verify_hashes,
+            retry_errors=retry_errors,
+        )
+        record_job_event(
+            conn,
+            job_type="scan",
+            job_ref_id=scan_run_id,
+            event_type="paused",
+            message=f"Queued source '{source.id}' as paused scan #{scan_run_id} (awaiting resume)",
+        )
+        conn.commit()
+    return ScanRunSummary(source_id=source.id, status="paused", scan_run_id=scan_run_id)
+
+
 def _update_scan_control_state(
     conn: sqlite3.Connection, scan_run_id: int, control_state: str
 ) -> None:
@@ -644,6 +754,12 @@ def scan_source(
         upsert_source(conn, source, now=started_at)
 
         resume_after_path: str | None = None
+        resume_after_key: tuple[int, tuple[str, ...]] | None = None
+        prev_files_discovered = 0
+        prev_files_processed = 0
+        prev_bytes_read = 0
+        already_indexed_paths: set[str] = set()
+
         if resume_scan_run_id is not None and table_exists(conn, "scan_checkpoints"):
             cp_row = conn.execute(
                 """
@@ -661,8 +777,44 @@ def scan_source(
                 )
             scan_run_id = int(cp_row["scan_run_id"])
             resume_after_path = cp_row["last_relative_path"]
+            if resume_after_path is not None:
+                resume_after_key = _bfs_path_key(resume_after_path)
+            prev_files_discovered = int(cp_row["files_discovered"] or 0)
+            prev_files_processed = int(cp_row["files_processed"] or 0)
+            prev_bytes_read = int(cp_row["bytes_read"] or 0)
             verify_hashes = bool(cp_row["verify_hashes"])
             retry_errors = bool(cp_row["retry_errors"])
+            summary.scan_run_id = scan_run_id
+
+            # Validate source BEFORE mutating checkpoint state so an unplugged drive
+            # NEVER destroys a resumable paused checkpoint!
+            validation = validate_source(source)
+            if validation.is_placeholder or not validation.available or not validation.readable:
+                reason = "; ".join(validation.errors or validation.warnings) or "Source unavailable"
+                _record_scan_error(
+                    conn,
+                    scan_run_id=scan_run_id,
+                    source_id=source.id,
+                    path=source.id,
+                    stage="source_validation",
+                    error_type="source_unavailable",
+                    message=f"Resume blocked (checkpoint preserved as paused): {reason}",
+                    retryable=True,
+                )
+                record_job_event(
+                    conn,
+                    job_type="scan",
+                    job_ref_id=scan_run_id,
+                    level="warning",
+                    event_type="source_unavailable",
+                    message=f"Cannot resume scan #{scan_run_id} ({source.id}): {reason}",
+                )
+                conn.commit()
+                summary.status = "source_unavailable"
+                summary.errors_count = 1
+                summary.warnings.append(reason)
+                return summary
+
             run_row = conn.execute(
                 "SELECT assets_created, locations_created, errors_count FROM scan_runs WHERE id = ?;",
                 (scan_run_id,),
@@ -671,11 +823,34 @@ def scan_source(
                 summary.assets_created = int(run_row["assets_created"])
                 summary.locations_created = int(run_row["locations_created"])
                 summary.errors_count = int(run_row["errors_count"])
+            summary.estimated_bytes = prev_bytes_read
+
+            if resume_after_key is not None:
+                already_indexed_paths = {
+                    str(r["relative_path"])
+                    for r in conn.execute(
+                        "SELECT relative_path FROM file_locations WHERE source_id = ?;",
+                        (source.id,),
+                    ).fetchall()
+                }
+
             conn.execute(
                 "UPDATE scan_runs SET status = 'running', finished_at = NULL WHERE id = ?;",
                 (scan_run_id,),
             )
             _update_scan_control_state(conn, scan_run_id, "normal")
+            _upsert_scan_checkpoint(
+                conn,
+                scan_run_id=scan_run_id,
+                source_id=source.id,
+                state="active",
+                last_relative_path=resume_after_path,
+                files_discovered=prev_files_discovered,
+                files_processed=prev_files_processed,
+                bytes_read=prev_bytes_read,
+                verify_hashes=verify_hashes,
+                retry_errors=retry_errors,
+            )
             record_job_event(
                 conn,
                 job_type="scan",
@@ -683,7 +858,10 @@ def scan_source(
                 event_type="resumed",
                 message=f"Resumed scan #{scan_run_id} for {source.id} after '{resume_after_path}'",
             )
+            conn.commit()
         else:
+            # Starting a fresh scan supersedes any stale paused checkpoints for this source
+            _supersede_paused_checkpoints(conn, source.id, new_state="cancelled")
             cur = conn.execute(
                 """
                 INSERT INTO scan_runs (
@@ -696,6 +874,7 @@ def scan_source(
                 (source.id, started_at, __version__, json.dumps(config_snapshot, ensure_ascii=False)),
             )
             scan_run_id = int(cur.lastrowid)
+            summary.scan_run_id = scan_run_id
             record_job_event(
                 conn,
                 job_type="scan",
@@ -703,47 +882,47 @@ def scan_source(
                 event_type="started",
                 message=f"Started read-only scan #{scan_run_id} for source '{source.id}'",
             )
-        summary.scan_run_id = scan_run_id
-        _upsert_scan_checkpoint(
-            conn,
-            scan_run_id=scan_run_id,
-            source_id=source.id,
-            state="active",
-            last_relative_path=resume_after_path,
-            files_discovered=summary.files_discovered,
-            files_processed=summary.files_processed,
-            bytes_read=summary.estimated_bytes,
-            verify_hashes=verify_hashes,
-            retry_errors=retry_errors,
-        )
-        conn.commit()
 
-        validation = validate_source(source)
-        if validation.is_placeholder or not validation.available or not validation.readable:
-            reason = "; ".join(validation.errors or validation.warnings) or "Source unavailable"
-            _record_scan_error(
+            validation = validate_source(source)
+            if validation.is_placeholder or not validation.available or not validation.readable:
+                reason = "; ".join(validation.errors or validation.warnings) or "Source unavailable"
+                _record_scan_error(
+                    conn,
+                    scan_run_id=scan_run_id,
+                    source_id=source.id,
+                    path=source.id,
+                    stage="source_validation",
+                    error_type="source_unavailable",
+                    message=reason,
+                    retryable=True,
+                )
+                summary.status = "source_unavailable"
+                summary.errors_count = 1
+                summary.warnings.append(reason)
+                conn.execute(
+                    """
+                    UPDATE scan_runs
+                    SET finished_at = ?, status = 'source_unavailable', errors_count = 1
+                    WHERE id = ?;
+                    """,
+                    (utc_now_iso(), scan_run_id),
+                )
+                conn.commit()
+                return summary
+
+            _upsert_scan_checkpoint(
                 conn,
                 scan_run_id=scan_run_id,
                 source_id=source.id,
-                path=source.id,
-                stage="source_validation",
-                error_type="source_unavailable",
-                message=reason,
-                retryable=True,
-            )
-            summary.status = "source_unavailable"
-            summary.errors_count = 1
-            summary.warnings.append(reason)
-            conn.execute(
-                """
-                UPDATE scan_runs
-                SET finished_at = ?, status = 'source_unavailable', errors_count = 1
-                WHERE id = ?;
-                """,
-                (utc_now_iso(), scan_run_id),
+                state="active",
+                last_relative_path=None,
+                files_discovered=0,
+                files_processed=0,
+                bytes_read=0,
+                verify_hashes=verify_hashes,
+                retry_errors=retry_errors,
             )
             conn.commit()
-            return summary
 
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS _seen_paths (relative_path TEXT PRIMARY KEY);")
         conn.execute("DELETE FROM _seen_paths;")
@@ -752,9 +931,12 @@ def scan_source(
         pending_ops = 0
         hashed_count = 0
         last_processed_rel: str | None = resume_after_path
+        past_checkpoint = resume_after_key is None
         was_paused = False
         was_cancelled = False
         scan_start_mono = time.monotonic()
+        emitted_progress_count = 0
+        last_progress_emit_mono = 0.0
 
         try:
             for item in iter_discovered_files(
@@ -780,10 +962,20 @@ def scan_source(
                     (item.relative_path,),
                 )
 
-                if resume_after_path is not None and item.relative_path <= resume_after_path:
-                    summary.files_skipped_unchanged += 1
-                    summary.files_processed += 1
-                    continue
+                # Safe BFS-monotonic checkpoint fast-forward:
+                # 1. Uses `(depth, parts)` matching `iter_discovered_files` BFS traversal order,
+                #    so nested subdirectory files are NEVER falsely skipped.
+                # 2. Only skips files already present in `file_locations`, so newly added or
+                #    previously-unindexed files before the checkpoint are still safely scanned.
+                if resume_after_key is not None and not past_checkpoint:
+                    item_key = _bfs_path_key(item.relative_path)
+                    if item_key <= resume_after_key:
+                        if item.relative_path in already_indexed_paths:
+                            summary.files_skipped_unchanged += 1
+                            summary.files_processed += 1
+                            continue
+                    else:
+                        past_checkpoint = True
 
                 try:
                     st = os.stat(item.absolute_path, follow_symlinks=False)
@@ -1098,7 +1290,8 @@ def scan_source(
                                 retryable=video_rec.retryable,
                             )
 
-                last_processed_rel = item.relative_path
+                if past_checkpoint:
+                    last_processed_rel = item.relative_path
                 pending_ops += 1
                 should_flush = pending_ops >= commit_batch_size or (
                     control is not None and (control.is_paused() or control.is_cancelled())
@@ -1110,9 +1303,15 @@ def scan_source(
                         source_id=source.id,
                         state="active",
                         last_relative_path=last_processed_rel,
-                        files_discovered=summary.files_discovered,
-                        files_processed=summary.files_processed,
-                        bytes_read=summary.estimated_bytes,
+                        files_discovered=max(summary.files_discovered, prev_files_discovered)
+                        if not past_checkpoint
+                        else summary.files_discovered,
+                        files_processed=max(summary.files_processed, prev_files_processed)
+                        if not past_checkpoint
+                        else summary.files_processed,
+                        bytes_read=max(summary.estimated_bytes, prev_bytes_read)
+                        if not past_checkpoint
+                        else summary.estimated_bytes,
                         verify_hashes=verify_hashes,
                         retry_errors=retry_errors,
                     )
@@ -1122,30 +1321,40 @@ def scan_source(
                         progress_callback(summary)
 
                 if control is not None:
-                    elapsed = max(0.001, time.monotonic() - scan_start_mono)
-                    rate_bps = summary.estimated_bytes / elapsed
-                    control.emit(
-                        JobEvent(
-                            job_type="scan",
-                            job_ref_id=scan_run_id,
-                            event_type="progress",
-                            message=f"Scanning {item.relative_path}",
-                            payload={
-                                "scan_run_id": scan_run_id,
-                                "source_id": source.id,
-                                "current_file": item.relative_path,
-                                "discovered": summary.files_discovered,
-                                "hashed": hashed_count,
-                                "metadata_parsed": summary.metadata_extracted,
-                                "indexed": summary.files_processed,
-                                "skipped": summary.files_skipped_unchanged,
-                                "failed": summary.errors_count,
-                                "bytes_read": summary.estimated_bytes,
-                                "bytes_per_sec": round(rate_bps, 1),
-                                "elapsed_seconds": round(elapsed, 2),
-                            },
-                        )
+                    now_mono = time.monotonic()
+                    should_emit = (
+                        emitted_progress_count < 5
+                        or (now_mono - last_progress_emit_mono) >= 0.08
+                        or control.is_paused()
+                        or control.is_cancelled()
                     )
+                    if should_emit:
+                        elapsed = max(0.001, now_mono - scan_start_mono)
+                        rate_bps = max(0, summary.estimated_bytes - prev_bytes_read) / elapsed
+                        control.emit(
+                            JobEvent(
+                                job_type="scan",
+                                job_ref_id=scan_run_id,
+                                event_type="progress",
+                                message=f"Scanning {item.relative_path}",
+                                payload={
+                                    "scan_run_id": scan_run_id,
+                                    "source_id": source.id,
+                                    "current_file": item.relative_path,
+                                    "discovered": summary.files_discovered,
+                                    "hashed": hashed_count,
+                                    "metadata_parsed": summary.metadata_extracted,
+                                    "indexed": summary.files_processed,
+                                    "skipped": summary.files_skipped_unchanged,
+                                    "failed": summary.errors_count,
+                                    "bytes_read": summary.estimated_bytes,
+                                    "bytes_per_sec": round(rate_bps, 1),
+                                    "elapsed_seconds": round(elapsed, 2),
+                                },
+                            )
+                        )
+                        emitted_progress_count += 1
+                        last_progress_emit_mono = now_mono
                     if control.is_cancelled():
                         was_cancelled = True
                         break
@@ -1158,6 +1367,12 @@ def scan_source(
             if was_paused or was_cancelled:
                 ctrl_state = "cancelled" if was_cancelled else "paused"
                 summary.status = ctrl_state
+                if not past_checkpoint:
+                    # Paused again during pre-checkpoint fast-forward: never regress saved counters!
+                    summary.files_discovered = max(summary.files_discovered, prev_files_discovered)
+                    summary.files_processed = max(summary.files_processed, prev_files_processed)
+                    summary.estimated_bytes = max(summary.estimated_bytes, prev_bytes_read)
+                    last_processed_rel = resume_after_path
                 _upsert_scan_checkpoint(
                     conn,
                     scan_run_id=scan_run_id,
@@ -1286,6 +1501,9 @@ def scan_source(
                 verify_hashes=verify_hashes,
                 retry_errors=retry_errors,
             )
+            _supersede_paused_checkpoints(
+                conn, source.id, keep_scan_run_id=scan_run_id, new_state="completed"
+            )
             _update_scan_control_state(conn, scan_run_id, "normal")
             record_job_event(
                 conn,
@@ -1315,6 +1533,19 @@ def scan_source(
         except KeyboardInterrupt:
             conn.rollback()
             summary.status = "interrupted"
+            _upsert_scan_checkpoint(
+                conn,
+                scan_run_id=scan_run_id,
+                source_id=source.id,
+                state="cancelled",
+                last_relative_path=last_processed_rel,
+                files_discovered=summary.files_discovered,
+                files_processed=summary.files_processed,
+                bytes_read=summary.estimated_bytes,
+                verify_hashes=verify_hashes,
+                retry_errors=retry_errors,
+            )
+            _update_scan_control_state(conn, scan_run_id, "cancelled")
             conn.execute(
                 """
                 UPDATE scan_runs
@@ -1339,6 +1570,18 @@ def scan_source(
             conn.rollback()
             summary.status = "failed"
             summary.errors_count += 1
+            _upsert_scan_checkpoint(
+                conn,
+                scan_run_id=scan_run_id,
+                source_id=source.id,
+                state="failed",
+                last_relative_path=last_processed_rel,
+                files_discovered=summary.files_discovered,
+                files_processed=summary.files_processed,
+                bytes_read=summary.estimated_bytes,
+                verify_hashes=verify_hashes,
+                retry_errors=retry_errors,
+            )
             _record_scan_error(
                 conn,
                 scan_run_id=scan_run_id,

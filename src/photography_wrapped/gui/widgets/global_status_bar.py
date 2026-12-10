@@ -75,6 +75,7 @@ class GlobalStatusBar(QFrame):
 
         self.ctx.worker.job_started.connect(self._on_job_started)
         self.ctx.worker.job_event.connect(self._on_job_event)
+        self.ctx.worker.job_control_changed.connect(self._on_job_control_changed)
         self.ctx.worker.job_finished.connect(self._on_job_finished)
         self.ctx.worker.data_changed.connect(lambda _: self.refresh_idle_state())
         self.ctx.toast_requested.connect(self.show_toast)
@@ -102,10 +103,20 @@ class GlobalStatusBar(QFrame):
         self.message_lbl.setText(title)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)
-        supports_pause = job_type in ("scan", "import_staging")
+        is_immich_meta = "Immich 純 Metadata" in title
+        supports_pause = job_type in ("scan", "import_staging") and not is_immich_meta
         self.pause_btn.setEnabled(supports_pause)
         self.resume_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
+
+    def _on_job_control_changed(self, _job_id: str, state: str) -> None:
+        if state == "pausing":
+            self._set_badge_state("warning", "暫停中…")
+            self.pause_btn.setEnabled(False)
+        elif state == "cancelling":
+            self._set_badge_state("warning", "取消中…")
+            self.pause_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(False)
 
     def _on_job_event(self, ev: JobEvent) -> None:
         p = ev.payload or {}
@@ -154,19 +165,32 @@ class GlobalStatusBar(QFrame):
             self._set_badge_state("error", "發生錯誤")
             self.message_lbl.setText(f"{job_type} 失敗：{str(error).splitlines()[0]}")
         else:
-            self._set_badge_state("success", "已完成")
-            if isinstance(result, dict) and result.get("mode") == "metadata_only":
-                self.message_lbl.setText(
-                    f"Immich 純 Metadata 同步完成：{result.get('files_processed', 0)} 筆（下載照片 0 B）"
-                )
-            elif isinstance(result, list) and result and isinstance(result[0], dict):
-                st = friendly_scan_status(str(result[0].get("status", "completed")))
-                self.message_lbl.setText(f"掃描任務：{st}")
-            elif isinstance(result, dict) and "status" in result:
-                st = friendly_scan_status(str(result["status"]))
-                self.message_lbl.setText(f"任務狀態：{st}")
+            statuses: list[str] = []
+            if isinstance(result, list):
+                statuses = [str(r.get("status", "")) for r in result if isinstance(r, dict)]
+            elif isinstance(result, dict) and result.get("status"):
+                statuses = [str(result["status"])]
+
+            if "paused" in statuses:
+                self._set_badge_state("warning", "已暫停")
+                self.message_lbl.setText("任務已安全暫停 — 隨時可點擊「繼續」從斷點接續")
+            elif "cancelled" in statuses:
+                self._set_badge_state("warning", "已取消")
+                self.message_lbl.setText("任務已安全取消（已提交的資料庫紀錄完整保留）")
+            elif statuses and all(s == "source_unavailable" for s in statuses):
+                self._set_badge_state("warning", "來源離線")
+                self.message_lbl.setText("來源無法存取或未掛載（既有紀錄與斷點已完整保留）")
             else:
-                self.message_lbl.setText(f"{job_type} 已完成")
+                self._set_badge_state("success", "已完成")
+                if isinstance(result, dict) and result.get("mode") == "metadata_only":
+                    self.message_lbl.setText(
+                        f"Immich 純 Metadata 同步完成：{result.get('files_processed', 0)} 筆（下載照片 0 B）"
+                    )
+                elif statuses:
+                    st = friendly_scan_status(statuses[-1])
+                    self.message_lbl.setText(f"掃描任務：{st}" if job_type == "scan" else f"任務狀態：{st}")
+                else:
+                    self.message_lbl.setText(f"{job_type} 已完成")
         self.refresh_idle_state()
 
     def refresh_idle_state(self) -> None:

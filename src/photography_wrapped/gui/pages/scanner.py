@@ -228,6 +228,7 @@ class ScannerPage(QWidget):
 
         self.ctx.worker.job_started.connect(self._on_job_started)
         self.ctx.worker.job_event.connect(self._on_job_event)
+        self.ctx.worker.job_control_changed.connect(self._on_job_control_changed)
         self.ctx.worker.job_finished.connect(self._on_job_finished)
         self.ctx.worker.data_changed.connect(lambda _: self.refresh())
         self.refresh()
@@ -362,6 +363,15 @@ class ScannerPage(QWidget):
     def resume_checkpoint(self, source_id: str, scan_run_id: int) -> None:
         if self.ctx.worker.is_busy():
             return
+        self._reset_live_metrics()
+        # Pre-populate telemetry from saved checkpoint so progress starts cleanly from pause point
+        for cp in self._paused_checkpoints:
+            if int(cp["scan_run_id"]) == int(scan_run_id):
+                self._stat_labels["discovered"].setText(str(cp.get("files_discovered", 0)))
+                self._stat_labels["indexed"].setText(str(cp.get("files_processed", 0)))
+                self._stat_labels["bytes_read"].setText(format_bytes(cp.get("bytes_read", 0)))
+                break
+        self.next_steps_row.setVisible(False)
         self.ctx.worker.start_job(
             job_type="scan",
             title=f"繼續掃描 #{scan_run_id} ({source_id})",
@@ -376,8 +386,29 @@ class ScannerPage(QWidget):
     def resume_latest_paused(self) -> None:
         if not self._paused_checkpoints:
             return
-        cp = self._paused_checkpoints[0]
-        self.resume_checkpoint(str(cp["source_id"]), int(cp["scan_run_id"]))
+        if len(self._paused_checkpoints) == 1:
+            cp = self._paused_checkpoints[0]
+            self.resume_checkpoint(str(cp["source_id"]), int(cp["scan_run_id"]))
+            return
+        # Multi-source paused batch: resume all paused checkpoints in original scan_run_id order
+        ordered = sorted(self._paused_checkpoints, key=lambda c: int(c["scan_run_id"]))
+        cp_pairs = [(str(c["source_id"]), int(c["scan_run_id"])) for c in ordered]
+        first = ordered[0]
+        self._reset_live_metrics()
+        self._stat_labels["discovered"].setText(str(first.get("files_discovered", 0)))
+        self._stat_labels["indexed"].setText(str(first.get("files_processed", 0)))
+        self._stat_labels["bytes_read"].setText(format_bytes(first.get("bytes_read", 0)))
+        self.next_steps_row.setVisible(False)
+        self.ctx.worker.start_job(
+            job_type="scan",
+            title=f"繼續 {len(cp_pairs)} 個已暫停掃描：{', '.join(s for s, _ in cp_pairs)}",
+            target=run_scan_worker,
+            args=(str(self.ctx.paths.db_path), [s for s, _ in cp_pairs]),
+            kwargs={
+                "resume_checkpoints": cp_pairs,
+                "run_relations_after": self.relations_chk.isChecked(),
+            },
+        )
 
     def retry_failed_items(self) -> None:
         if self.ctx.worker.is_busy():
@@ -404,15 +435,25 @@ class ScannerPage(QWidget):
         self.summary_lbl.setText("")
 
     def _on_job_started(self, _jid: str, job_type: str, title: str) -> None:
-        is_scan = job_type == "scan"
+        is_scan = job_type == "scan" and "Immich 純 Metadata" not in title
         self.start_btn.setEnabled(False)
         self.resume_btn.setEnabled(False)
         self.pause_btn.setEnabled(is_scan)
         self.cancel_btn.setEnabled(is_scan)
         self.retry_failed_btn.setEnabled(False)
         if is_scan:
+            self.next_steps_row.setVisible(False)
             self.current_file_lbl.setText(title)
             self.progress_bar.setRange(0, 0)
+
+    def _on_job_control_changed(self, _jid: str, state: str) -> None:
+        if state == "pausing":
+            self.pause_btn.setEnabled(False)
+            self.current_file_lbl.setText("⏳ 正在安全暫停（等待目前檔案完成並寫入斷點）…")
+        elif state == "cancelling":
+            self.pause_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(False)
+            self.current_file_lbl.setText("⏳ 正在安全取消掃描（保留已提交紀錄）…")
 
     def _on_job_event(self, ev: JobEvent) -> None:
         if ev.job_type != "scan":
@@ -438,11 +479,13 @@ class ScannerPage(QWidget):
         self.cancel_btn.setEnabled(False)
         self.retry_failed_btn.setEnabled(True)
         self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(100 if not error else 0)
         if job_type == "scan":
             if error:
+                self.progress_bar.setValue(0)
                 self.current_file_lbl.setText(f"掃描發生錯誤：{str(error).splitlines()[0]}")
+                self.next_steps_row.setVisible(False)
             elif isinstance(result, list) and result:
+                statuses = [str(r.get("status", "")) for r in result if isinstance(r, dict)]
                 parts = []
                 for r in result:
                     parts.append(
@@ -466,9 +509,25 @@ class ScannerPage(QWidget):
                         )
                     except Exception:
                         pass
-                self.current_file_lbl.setText("掃描任務結束")
+                if "paused" in statuses:
+                    self.progress_bar.setValue(0)
+                    self.current_file_lbl.setText("⏸ 掃描已安全暫停 — 可隨時點擊「繼續已暫停掃描」從斷點接續")
+                    self.next_steps_row.setVisible(False)
+                elif "cancelled" in statuses:
+                    self.progress_bar.setValue(0)
+                    self.current_file_lbl.setText("✕ 掃描已安全取消（已提交的資料庫紀錄完整保留）")
+                    self.next_steps_row.setVisible(False)
+                elif statuses and all(s == "source_unavailable" for s in statuses):
+                    self.progress_bar.setValue(0)
+                    self.current_file_lbl.setText("⚠ 來源離線或不可讀（既有斷點與資料庫紀錄皆完整保留）")
+                    self.next_steps_row.setVisible(False)
+                else:
+                    self.progress_bar.setValue(100)
+                    self.current_file_lbl.setText("✓ 掃描任務已完成")
+                    self.next_steps_row.setVisible(True)
                 self.summary_lbl.setText("；".join(parts) + extra_note)
-                self.next_steps_row.setVisible(True)
+            else:
+                self.progress_bar.setValue(0)
         self.refresh()
 
     def refresh_errors(self) -> None:

@@ -7,7 +7,7 @@ from typing import Any
 
 from photography_wrapped.scanner.metadata import MetadataExtractor
 from photography_wrapped.scanner.relations import build_relations
-from photography_wrapped.scanner.scanner import scan_source
+from photography_wrapped.scanner.scanner import create_paused_scan_checkpoint, scan_source
 from photography_wrapped.services.sources_service import get_source_config
 from photography_wrapped.workers.job_control import JobController, JobEvent
 
@@ -19,12 +19,16 @@ def run_scan_worker(
     verify_hashes: bool = False,
     retry_errors: bool = False,
     resume_scan_run_id: int | None = None,
+    resume_checkpoints: list[tuple[str, int]] | None = None,
     run_relations_after: bool = True,
     event_queue: Any = None,
     pause_event: Any = None,
     cancel_event: Any = None,
 ) -> list[dict[str, Any]]:
-    """Execute one or more read-only source scans in an isolated worker process."""
+    """Execute one or more read-only source scans in an isolated worker process.
+
+    Preserves remaining unstarted sources as paused checkpoints if paused mid-batch!
+    """
     db_path = Path(db_path_str)
 
     def _emit(ev: JobEvent) -> None:
@@ -39,9 +43,33 @@ def run_scan_worker(
     extractor = MetadataExtractor()
     results: list[dict[str, Any]] = []
 
-    for idx, sid in enumerate(source_ids):
-        if ctrl.is_cancelled() or ctrl.is_paused():
+    # Build normalized queue of (source_id, optional_resume_scan_run_id)
+    work_items: list[tuple[str, int | None]] = []
+    if resume_checkpoints:
+        for sid, run_id in resume_checkpoints:
+            work_items.append((str(sid), int(run_id)))
+    else:
+        for idx, sid in enumerate(source_ids):
+            work_items.append((str(sid), resume_scan_run_id if idx == 0 else None))
+
+    for idx, (sid, target_resume_id) in enumerate(work_items):
+        if ctrl.is_cancelled():
             break
+        if ctrl.is_paused():
+            # Preserve every remaining unstarted source as a paused checkpoint
+            # (unless it already has a paused checkpoint from resume_checkpoints).
+            for rem_sid, rem_resume_id in work_items[idx:]:
+                if rem_resume_id is None:
+                    rem_source = get_source_config(db_path, rem_sid)
+                    rem_summary = create_paused_scan_checkpoint(
+                        db_path,
+                        rem_source,
+                        verify_hashes=verify_hashes,
+                        retry_errors=retry_errors,
+                    )
+                    results.append(rem_summary.__dict__)
+            break
+
         source = get_source_config(db_path, sid)
         res = scan_source(
             db_path,
@@ -50,10 +78,22 @@ def run_scan_worker(
             verify_hashes=verify_hashes,
             retry_errors=retry_errors,
             control=ctrl,
-            resume_scan_run_id=resume_scan_run_id if idx == 0 else None,
+            resume_scan_run_id=target_resume_id,
         )
         results.append(res.__dict__)
-        if res.status in ("paused", "cancelled"):
+        if res.status == "cancelled":
+            break
+        if res.status == "paused":
+            # Also queue any remaining unstarted sources in this multi-source run as paused
+            for rem_sid, rem_resume_id in work_items[idx + 1 :]:
+                if rem_resume_id is None:
+                    rem_source = get_source_config(db_path, rem_sid)
+                    create_paused_scan_checkpoint(
+                        db_path,
+                        rem_source,
+                        verify_hashes=verify_hashes,
+                        retry_errors=retry_errors,
+                    )
             break
 
     if (

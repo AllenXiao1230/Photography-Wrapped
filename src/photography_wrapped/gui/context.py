@@ -71,6 +71,7 @@ class QtWorkerBridge(QObject):
 
     job_started = Signal(str, str, str)  # job_id, job_type, title
     job_event = Signal(object)  # JobEvent
+    job_control_changed = Signal(str, str)  # job_id, "pausing" | "cancelling"
     job_finished = Signal(str, str, object, object)  # job_id, job_type, result, error
     data_changed = Signal(str)
 
@@ -124,10 +125,12 @@ class QtWorkerBridge(QObject):
     def request_pause(self) -> None:
         if self._handle is not None and not self._handle.finished:
             self._handle.request_pause()
+            self.job_control_changed.emit(self._handle.info.job_id, "pausing")
 
     def request_cancel(self) -> None:
         if self._handle is not None and not self._handle.finished:
             self._handle.request_cancel()
+            self.job_control_changed.emit(self._handle.info.job_id, "cancelling")
 
     def _tick(self) -> None:
         if self._handle is None:

@@ -1038,10 +1038,15 @@ def sync_immich_metadata_only(
         tags_to_apply: list[tuple[int, str, str]] = []
 
         was_cancelled = False
+        was_paused = False
         for idx, asset in enumerate(assets, start=1):
-            if control is not None and (control.is_cancelled() or control.is_paused()):
-                was_cancelled = True
-                break
+            if control is not None:
+                if control.is_cancelled():
+                    was_cancelled = True
+                    break
+                if control.is_paused():
+                    was_paused = True
+                    break
 
             im_id = str(asset["id"])
             atype = str(asset.get("type") or "IMAGE").upper()
@@ -1522,34 +1527,58 @@ def sync_immich_metadata_only(
                     if rcur.rowcount > 0:
                         stats["live_photo_relations_created"] += 1
 
-        final_status = "interrupted" if was_cancelled else "completed"
-        stats["status"] = "cancelled" if was_cancelled else "completed"
-        conn.execute(
-            """
-            UPDATE scan_runs
-            SET finished_at = ?, status = ?,
-                files_discovered = ?, files_processed = ?,
-                assets_created = ?, locations_created = ?, errors_count = ?
-            WHERE id = ?;
-            """,
-            (
-                utc_now_iso(),
-                final_status,
-                stats["files_discovered"],
-                stats["files_processed"],
-                stats["assets_created"],
-                stats["locations_created"],
-                stats["errors_count"],
-                scan_run_id,
-            ),
-        )
+        interrupted = was_cancelled or was_paused
+        final_status = "interrupted" if interrupted else "completed"
+        stats["status"] = "cancelled" if was_cancelled else ("paused" if was_paused else "completed")
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_runs);").fetchall()}
+        if "control_state" in cols:
+            conn.execute(
+                """
+                UPDATE scan_runs
+                SET finished_at = ?, status = ?, control_state = ?,
+                    files_discovered = ?, files_processed = ?,
+                    assets_created = ?, locations_created = ?, errors_count = ?
+                WHERE id = ?;
+                """,
+                (
+                    utc_now_iso(),
+                    final_status,
+                    "cancelled" if was_cancelled else ("paused" if was_paused else "normal"),
+                    stats["files_discovered"],
+                    stats["files_processed"],
+                    stats["assets_created"],
+                    stats["locations_created"],
+                    stats["errors_count"],
+                    scan_run_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE scan_runs
+                SET finished_at = ?, status = ?,
+                    files_discovered = ?, files_processed = ?,
+                    assets_created = ?, locations_created = ?, errors_count = ?
+                WHERE id = ?;
+                """,
+                (
+                    utc_now_iso(),
+                    final_status,
+                    stats["files_discovered"],
+                    stats["files_processed"],
+                    stats["assets_created"],
+                    stats["locations_created"],
+                    stats["errors_count"],
+                    scan_run_id,
+                ),
+            )
         record_job_event(
             conn,
             job_type="scan",
             job_ref_id=scan_run_id,
             event_type=stats["status"],
             message=(
-                f"Immich metadata-only sync #{scan_run_id} finished: "
+                f"Immich metadata-only sync #{scan_run_id} {stats['status']}: "
                 f"{stats['files_processed']} assets indexed (0 bytes of media downloaded)"
             ),
             payload=stats,
@@ -1565,12 +1594,21 @@ def sync_immich_metadata_only(
             stats["album_tags_applied"] += 1
 
     if control is not None:
+        end_msg = (
+            f"Immich 純 Metadata 同步已取消：已索引 {stats['files_processed']} 筆（可隨時重跑冪等補齊）"
+            if was_cancelled
+            else (
+                f"Immich 純 Metadata 同步已暫停：已索引 {stats['files_processed']} 筆（重跑將冪等補齊剩餘項目）"
+                if was_paused
+                else f"Immich 純 Metadata 同步完成：{stats['files_processed']} 筆（下載照片 0 B）"
+            )
+        )
         control.emit(
             JobEvent(
                 job_type="scan",
                 job_ref_id=scan_run_id,
                 event_type=stats["status"],
-                message=f"Immich 純 Metadata 同步完成：{stats['files_processed']} 筆（下載照片 0 B）",
+                message=end_msg,
                 payload=stats,
             )
         )

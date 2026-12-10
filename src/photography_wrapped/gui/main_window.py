@@ -171,7 +171,10 @@ class MainWindow(QMainWindow):
         info = ref if isinstance(ref, dict) else {}
         if job_type == "scan" and info.get("scan_run_id") and info.get("source_id"):
             self.navigate_to("scanner")
-            self.scanner_page.resume_checkpoint(str(info["source_id"]), int(info["scan_run_id"]))
+            if len(self.scanner_page._paused_checkpoints) > 1:
+                self.scanner_page.resume_latest_paused()
+            else:
+                self.scanner_page.resume_checkpoint(str(info["source_id"]), int(info["scan_run_id"]))
         elif job_type == "import_staging" and info.get("id"):
             self.navigate_to("staging")
             self.staging_page.launch_staging_batch(int(info["id"]), str(info.get("label", "")))

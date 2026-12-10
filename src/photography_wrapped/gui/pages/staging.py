@@ -212,6 +212,7 @@ class StagingPage(QWidget):
 
         self.ctx.worker.job_started.connect(self._on_job_started)
         self.ctx.worker.job_event.connect(self._on_job_event)
+        self.ctx.worker.job_control_changed.connect(self._on_job_control_changed)
         self.ctx.worker.job_finished.connect(self._on_job_finished)
         self.ctx.worker.data_changed.connect(lambda _: self.refresh_batches())
         self.refresh_batches()
@@ -741,13 +742,25 @@ class StagingPage(QWidget):
     # ------------------------------------------------------------------
     def _on_job_started(self, _jid: str, job_type: str, title: str) -> None:
         is_stage = job_type == "import_staging"
-        self.pause_btn.setEnabled(is_stage or job_type == "scan")
-        self.cancel_btn.setEnabled(is_stage or job_type == "scan")
+        is_immich_meta = job_type == "scan" and "Immich 純 Metadata" in title
+        # Immich metadata-only sync is idempotent (cancel & re-run), so only staging copy enables Pause
+        self.pause_btn.setEnabled(is_stage)
+        self.cancel_btn.setEnabled(is_stage or is_immich_meta)
         self.copy_btn.setEnabled(False)
         self.immich_copy_btn.setEnabled(False)
         self.immich_meta_sync_btn.setEnabled(False)
-        if is_stage or "Immich" in title:
+        if is_stage or is_immich_meta:
+            self.immich_next_row.setVisible(False)
             self.current_file_lbl.setText(title)
+
+    def _on_job_control_changed(self, _jid: str, state: str) -> None:
+        if state == "pausing":
+            self.pause_btn.setEnabled(False)
+            self.current_file_lbl.setText("⏳ 正在安全暫停…")
+        elif state == "cancelling":
+            self.pause_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(False)
+            self.current_file_lbl.setText("⏳ 正在安全取消…")
 
     def _on_job_event(self, ev: JobEvent) -> None:
         p = ev.payload or {}
@@ -789,6 +802,15 @@ class StagingPage(QWidget):
                 first_err = str(error).splitlines()[0]
                 self.current_file_lbl.setText(f"純 Metadata 同步錯誤：{first_err}")
                 self.immich_conn_lbl.setText(f"純 Metadata 同步錯誤：{first_err}")
+                self.immich_next_row.setVisible(False)
+            elif result.get("status") in ("cancelled", "paused"):
+                msg = (
+                    f"⏸ Immich 純 Metadata 同步已中止（已索引 {result.get('files_processed', 0)} 筆，"
+                    f"下載照片 0 B；再次點擊同步將自動冪等補齊剩餘項目）"
+                )
+                self.current_file_lbl.setText(msg)
+                self.immich_conn_lbl.setText(msg)
+                self.immich_next_row.setVisible(False)
             else:
                 msg = (
                     f"✓ Immich 純 Metadata 同步完成（下載照片 0 B）："
