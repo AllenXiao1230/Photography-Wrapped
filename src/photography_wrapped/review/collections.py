@@ -185,6 +185,27 @@ def add_to_collection(
             (cid,),
         ).fetchone()[0]
         next_order = int(max_order) + 1
+        existing_item = conn.execute(
+            """
+            SELECT title, caption, display_date, display_location
+            FROM collection_items
+            WHERE collection_id = ? AND asset_id = ?;
+            """,
+            (cid, asset_id),
+        ).fetchone()
+
+        def _resolve_text_field(new_val: str | None, col_name: str) -> str | None:
+            # Passing None keeps existing value; passing "" explicitly clears the field to NULL.
+            if new_val is None:
+                return existing_item[col_name] if existing_item is not None else None
+            stripped = new_val.strip()
+            return stripped if stripped else None
+
+        eff_title = _resolve_text_field(title, "title")
+        eff_caption = _resolve_text_field(caption, "caption")
+        eff_date = _resolve_text_field(display_date, "display_date")
+        eff_loc = _resolve_text_field(display_location, "display_location")
+
         conn.execute(
             """
             INSERT INTO collection_items (
@@ -194,10 +215,10 @@ def add_to_collection(
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(collection_id, asset_id) DO UPDATE SET
-                title = COALESCE(excluded.title, collection_items.title),
-                caption = COALESCE(excluded.caption, collection_items.caption),
-                display_date = COALESCE(excluded.display_date, collection_items.display_date),
-                display_location = COALESCE(excluded.display_location, collection_items.display_location),
+                title = excluded.title,
+                caption = excluded.caption,
+                display_date = excluded.display_date,
+                display_location = excluded.display_location,
                 hide_location = excluded.hide_location,
                 include_in_pdf = excluded.include_in_pdf,
                 include_in_video = excluded.include_in_video,
@@ -207,10 +228,10 @@ def add_to_collection(
                 cid,
                 asset_id,
                 next_order,
-                title,
-                caption,
-                display_date,
-                display_location,
+                eff_title,
+                eff_caption,
+                eff_date,
+                eff_loc,
                 1 if hide_location else 0,
                 1 if include_in_pdf else 0,
                 1 if include_in_video else 0,

@@ -100,15 +100,21 @@ def query_assets(
             "(SELECT COUNT(*) FROM file_locations fld WHERE fld.asset_id = a.id AND fld.is_available = 1) = 1"
         )
     if search:
-        like_val = f"%{search.strip()}%"
+        escaped = (
+            search.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        like_val = f"%{escaped}%"
         clauses.append(
             """(
                 EXISTS (
                     SELECT 1 FROM file_locations flq
                     WHERE flq.asset_id = a.id AND flq.is_available = 1
-                      AND (flq.file_name LIKE ? OR flq.relative_path LIKE ?)
+                      AND (flq.file_name LIKE ? ESCAPE '\\' OR flq.relative_path LIKE ? ESCAPE '\\')
                 )
-                OR a.sha256 LIKE ?
+                OR a.sha256 LIKE ? ESCAPE '\\'
             )"""
         )
         params.extend([like_val, like_val, like_val])

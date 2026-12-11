@@ -14,13 +14,19 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from photography_wrapped import __version__
-from photography_wrapped.db import connect_db, utc_now_iso
+from photography_wrapped.db import (
+    assert_path_outside_sources,
+    atomic_move_file,
+    connect_db,
+    utc_now_iso,
+)
 from photography_wrapped.exports.export_runs import record_export_run
 from photography_wrapped.exports.pdf_report import find_headless_browser
 from photography_wrapped.exports.report_data import build_annual_analytics_snapshot
@@ -75,22 +81,24 @@ def _render_slide_card_png(
         html_tmp = out_png.with_suffix(".html")
         html_tmp.write_text(card_html, encoding="utf-8")
         try:
-            proc = subprocess.run(
-                [
-                    browser,
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-sandbox",
-                    "--hide-scrollbars",
-                    f"--window-size={width},{height}",
-                    f"--screenshot={out_png}",
-                    html_tmp.as_uri(),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            base_cmd = [
+                browser,
+                "--headless=new",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                f"--window-size={width},{height}",
+                f"--screenshot={out_png}",
+                html_tmp.as_uri(),
+            ]
+            proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=30, check=False)
+            if proc.returncode != 0 or not out_png.is_file() or out_png.stat().st_size == 0:
+                proc = subprocess.run(
+                    [base_cmd[0], "--no-sandbox", *base_cmd[1:]],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
             if proc.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:
                 return
         finally:
@@ -155,6 +163,8 @@ def _encode_still_segment(
             "-y",
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-i",
             str(image_path),
             "-vf",
@@ -184,6 +194,8 @@ def _encode_still_segment(
             "-y",
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-loop",
             "1",
             "-i",
@@ -235,6 +247,8 @@ def _encode_video_clip_segment(
         "-y",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-i",
         str(clip_path),
         "-t",
@@ -296,18 +310,11 @@ def render_annual_video(
         raise VideoRenderError("ffmpeg executable not found; install with 'brew install ffmpeg'.")
 
     resolved_db = Path(db_path).expanduser()
-    out_mp4 = Path(output_mp4_path).expanduser().resolve()
+    # Check source directory isolation BEFORE creating any directories!
+    out_mp4 = assert_path_outside_sources(
+        resolved_db, Path(output_mp4_path), label="Video output path"
+    )
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-
-    # Protect source directories from accidental output overlap
-    with connect_db(resolved_db, read_only=True) as conn:
-        for src_row in conn.execute("SELECT configured_path FROM sources;").fetchall():
-            raw_p = str(src_row["configured_path"])
-            if raw_p.startswith(("immich://", "http://", "https://")):
-                continue
-            src_real = Path(raw_p).expanduser().resolve()
-            if out_mp4.parent == src_real or out_mp4.parent.is_relative_to(src_real):
-                raise ValueError("Video output path cannot reside inside a read-only source directory.")
 
     resolved_audio: Path | None = None
     if audio_path is not None:
@@ -441,7 +448,8 @@ def render_annual_video(
 
                 if month_chapters and cur_month and cur_month != last_month:
                     last_month = cur_month
-                    ch_png = tmp_dir / f"chapter_{cur_month}.png"
+                    safe_month_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", cur_month).strip("_") or "chapter"
+                    ch_png = tmp_dir / f"chapter_{seg_idx:04d}_{safe_month_tag}.png"
                     _render_slide_card_png(
                         ch_png,
                         width=width,
@@ -451,7 +459,7 @@ def render_annual_video(
                         lines=[],
                         ffmpeg_path=ffmpeg,
                     )
-                    seg_ch = next_seg(f"ch_{cur_month}")
+                    seg_ch = next_seg(f"ch_{safe_month_tag}")
                     _encode_still_segment(
                         ffmpeg,
                         ch_png,
@@ -560,8 +568,12 @@ def render_annual_video(
 
         # 5. Concat all video segments (and optionally mux user audio)
         concat_list = tmp_dir / "concat.txt"
+
+        def _escape_concat_path(p: Path) -> str:
+            return p.as_posix().replace("'", "'\\''")
+
         concat_list.write_text(
-            "".join(f"file '{p.as_posix()}'\n" for p in segment_files),
+            "".join(f"file '{_escape_concat_path(p)}'\n" for p in segment_files),
             encoding="utf-8",
         )
         tmp_out = tmp_dir / "final.mp4"
@@ -572,6 +584,8 @@ def render_annual_video(
                 "-y",
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file,pipe",
                 "-f",
                 "concat",
                 "-safe",
@@ -601,13 +615,15 @@ def render_annual_video(
                 "-y",
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file,pipe",
                 "-f",
                 "concat",
                 "-safe",
                 "0",
                 "-i",
                 str(concat_list),
-                "-c",
+                "-c:v",
                 "copy",
                 "-movflags",
                 "+faststart",
@@ -619,7 +635,7 @@ def render_annual_video(
         if proc.returncode != 0 or not tmp_out.is_file():
             raise VideoRenderError(f"FFmpeg concat failed: {proc.stderr.strip()}")
 
-        os.replace(tmp_out, out_mp4)
+        atomic_move_file(tmp_out, out_mp4)
 
     # 6. Verify output video via FFprobe
     ffprobe = find_ffprobe()

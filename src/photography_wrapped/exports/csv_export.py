@@ -5,7 +5,16 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
-from photography_wrapped.db import connect_db, table_exists
+from photography_wrapped.db import assert_path_outside_sources, connect_db, table_exists
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _neutralize_csv_formula(value: object) -> object:
+    """Prevent CSV/DDE formula injection when opened in Excel or Numbers."""
+    if isinstance(value, str) and value and value[0] in _FORMULA_PREFIXES:
+        return "'" + value
+    return value
 
 BASE_LOCATION_COLUMNS = [
     "location_id",
@@ -64,7 +73,7 @@ def export_inventory_csv(
     - GPS coordinates are omitted unless include_gps=True.
     - Full private absolute paths, raw metadata JSON, and camera serial numbers are never exported.
     """
-    out = Path(output_path).expanduser()
+    out = assert_path_outside_sources(db_path, Path(output_path), label="CSV export path")
     out.parent.mkdir(parents=True, exist_ok=True)
 
     columns = list(BASE_LOCATION_COLUMNS)
@@ -145,7 +154,7 @@ def export_inventory_csv(
                 if not batch:
                     break
                 for row in batch:
-                    record = {col: row[col] for col in columns}
+                    record = {col: _neutralize_csv_formula(row[col]) for col in columns}
                     writer.writerow(record)
                     rows_written += 1
     return rows_written

@@ -8,6 +8,7 @@ import shutil
 import ssl
 import subprocess
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -156,13 +157,38 @@ def start_mock_immich_server(
                 items = [meta for meta, _ in state.assets.values()]
                 if body.get("isFavorite"):
                     items = [x for x in items if x.get("isFavorite")]
-                if body.get("takenAfter"):
-                    yr = str(body["takenAfter"])[:4]
-                    items = [
-                        x
-                        for x in items
-                        if str(x.get("localDateTime") or "").startswith(yr)
-                    ]
+                def _parse_iso(val: Any) -> datetime | None:
+                    if not val:
+                        return None
+                    s = str(val).strip()
+                    if s.endswith("Z"):
+                        s = s[:-1] + "+00:00"
+                    try:
+                        dt = datetime.fromisoformat(s)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        return dt.astimezone(timezone.utc)
+                    except ValueError:
+                        return None
+
+                taken_after = _parse_iso(body.get("takenAfter"))
+                taken_before = _parse_iso(body.get("takenBefore"))
+                if taken_after is not None or taken_before is not None:
+                    filtered = []
+                    for x in items:
+                        dt = _parse_iso(
+                            x.get("fileCreatedAt")
+                            or (x.get("exifInfo") or {}).get("dateTimeOriginal")
+                            or x.get("localDateTime")
+                        )
+                        if dt is None:
+                            continue
+                        if taken_after is not None and dt < taken_after:
+                            continue
+                        if taken_before is not None and dt > taken_before:
+                            continue
+                        filtered.append(x)
+                    items = filtered
                 self._send_json({"assets": {"items": items, "nextPage": None, "total": len(items)}})
                 return
             self.send_response(405)

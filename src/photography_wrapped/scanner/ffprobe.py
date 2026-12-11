@@ -90,6 +90,8 @@ def extract_video_metadata(
         ffprobe_path,
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-print_format",
         "json",
         "-show_format",

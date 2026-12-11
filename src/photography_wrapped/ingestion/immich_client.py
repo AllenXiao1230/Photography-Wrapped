@@ -17,6 +17,36 @@ from photography_wrapped import __version__
 
 TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 USER_AGENT = f"PhotographyWrapped/{__version__} (macOS; ImmichReadOnlySync)"
+MAX_JSON_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-origin or HTTPS->HTTP redirects so API keys & CF secrets NEVER leak."""
+
+    def __init__(self, allowed_scheme: str, allowed_netloc: str) -> None:
+        super().__init__()
+        self._allowed_scheme = allowed_scheme.lower()
+        self._allowed_netloc = allowed_netloc.lower()
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        parsed = urllib.parse.urlparse(newurl)
+        new_scheme = parsed.scheme.lower()
+        new_netloc = parsed.netloc.lower()
+        downgraded = self._allowed_scheme == "https" and new_scheme != "https"
+        if new_netloc != self._allowed_netloc or downgraded:
+            raise ImmichClientError(
+                f"安全阻擋：Immich 伺服器重導向至不同主機或降級協定 ({new_scheme}://{new_netloc})，"
+                "已拒絕傳送 API Key 與憑證（若啟用 Cloudflare Access，請確認 Service Token 設定正確）。"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class ImmichClientError(RuntimeError):
@@ -151,6 +181,12 @@ class ImmichReadOnlyClient:
         self.config = config
         self.api_base = config.normalized_api_base()
         self._ssl_context = _build_ssl_context(config)
+        parsed_base = urllib.parse.urlparse(self.api_base)
+        handlers: list[Any] = [
+            _SameOriginRedirectHandler(parsed_base.scheme, parsed_base.netloc),
+            urllib.request.HTTPSHandler(context=self._ssl_context),
+        ]
+        self._opener = urllib.request.build_opener(*handlers)
 
     def _headers(self, *, accept: str = "application/json", content_type: str | None = None) -> dict[str, str]:
         hdrs = {
@@ -190,10 +226,12 @@ class ImmichReadOnlyClient:
         for attempt in range(self.config.max_retries + 1):
             req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(
-                    req, timeout=self.config.timeout_seconds, context=self._ssl_context
-                ) as resp:
-                    raw = resp.read()
+                with self._opener.open(req, timeout=self.config.timeout_seconds) as resp:
+                    raw = resp.read(MAX_JSON_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_JSON_RESPONSE_BYTES:
+                        raise ImmichClientError(
+                            f"Immich 回應超過大小上限 ({MAX_JSON_RESPONSE_BYTES // (1024 * 1024)} MB): {endpoint}"
+                        )
                     if not raw:
                         return {}
                     return json.loads(raw.decode("utf-8"))
@@ -317,8 +355,10 @@ class ImmichReadOnlyClient:
                     "isTrashed": False,
                 }
                 if year is not None:
-                    payload["takenAfter"] = f"{year:04d}-01-01T00:00:00.000Z"
-                    payload["takenBefore"] = f"{year:04d}-12-31T23:59:59.999Z"
+                    # Pad UTC bounds by +/-14h so local-time photos across UTC-12..UTC+14
+                    # (e.g., Taiwan UTC+8 Jan 1 00:00-07:59) are never dropped by UTC query edges.
+                    payload["takenAfter"] = f"{year - 1:04d}-12-31T10:00:00.000Z"
+                    payload["takenBefore"] = f"{year + 1:04d}-01-01T14:00:00.000Z"
                 if favorites_only:
                     payload["isFavorite"] = True
                 if not include_videos:
@@ -333,6 +373,12 @@ class ImmichReadOnlyClient:
                     if isinstance(it, dict) and it.get("id"):
                         if not include_videos and str(it.get("type") or "").upper() == "VIDEO":
                             continue
+                        if year is not None:
+                            exif_dt = (it.get("exifInfo") or {}).get("dateTimeOriginal")
+                            local_dt = str(it.get("localDateTime") or exif_dt or it.get("fileCreatedAt") or "")
+                            if local_dt and len(local_dt) >= 4 and local_dt[:4].isdigit():
+                                if int(local_dt[:4]) != year:
+                                    continue
                         raw_items.append(it)
                 next_page = assets_obj.get("nextPage") if isinstance(assets_obj, dict) else None
                 if next_page is None or str(next_page).strip() == "":
@@ -383,8 +429,8 @@ class ImmichReadOnlyClient:
             try:
                 hasher = hashlib.sha256()
                 total_bytes = 0
-                with urllib.request.urlopen(
-                    req, timeout=self.config.timeout_seconds, context=self._ssl_context
+                with self._opener.open(
+                    req, timeout=self.config.timeout_seconds
                 ) as resp, open(dest_tmp_path, "wb") as out_f:
                     while True:
                         if cancel_check is not None and cancel_check():

@@ -163,9 +163,34 @@ def _upsert_metadata_provenance(
     )
 
 
+def _get_user_timestamp_override(
+    conn: sqlite3.Connection, asset_id: int
+) -> tuple[str | None, str | None, str | None] | None:
+    """Return `(captured_at_local, captured_at_utc, timezone_status)` if user manually overrode capture time."""
+    if not table_exists(conn, "user_overrides"):
+        return None
+    ov = conn.execute(
+        """
+        SELECT captured_at_local, captured_at_utc, timezone_status
+        FROM user_overrides
+        WHERE asset_id = ?;
+        """,
+        (asset_id,),
+    ).fetchone()
+    if ov is not None and (ov["captured_at_local"] is not None or ov["captured_at_utc"] is not None):
+        return (ov["captured_at_local"], ov["captured_at_utc"], ov["timezone_status"] or "unknown")
+    return None
+
+
 def _upsert_photo_metadata(
     conn: sqlite3.Connection, asset_id: int, record: PhotoMetadataRecord
 ) -> None:
+    ts_ov = _get_user_timestamp_override(conn, asset_id)
+    eff_raw = record.captured_at_raw
+    eff_local = ts_ov[0] if ts_ov else record.captured_at_local
+    eff_utc = ts_ov[1] if ts_ov else record.captured_at_utc
+    eff_source = "user_override" if ts_ov else record.captured_at_source
+    eff_tz = ts_ov[2] if ts_ov else record.timezone_status
     conn.execute(
         """
         INSERT INTO photo_metadata (
@@ -180,7 +205,7 @@ def _upsert_photo_metadata(
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(asset_id) DO UPDATE SET
-            captured_at_raw = excluded.captured_at_raw,
+            captured_at_raw = CASE WHEN photo_metadata.captured_at_source = 'user_override' AND excluded.captured_at_source = 'user_override' THEN photo_metadata.captured_at_raw ELSE excluded.captured_at_raw END,
             captured_at_local = excluded.captured_at_local,
             captured_at_utc = excluded.captured_at_utc,
             captured_at_source = excluded.captured_at_source,
@@ -210,11 +235,11 @@ def _upsert_photo_metadata(
         """,
         (
             asset_id,
-            record.captured_at_raw,
-            record.captured_at_local,
-            record.captured_at_utc,
-            record.captured_at_source,
-            record.timezone_status,
+            eff_raw,
+            eff_local,
+            eff_utc,
+            eff_source,
+            eff_tz,
             record.camera_make,
             record.camera_model,
             record.lens_make,
@@ -266,6 +291,12 @@ def _upsert_photo_metadata(
 def _upsert_video_metadata(
     conn: sqlite3.Connection, asset_id: int, record: VideoMetadataRecord
 ) -> None:
+    ts_ov = _get_user_timestamp_override(conn, asset_id)
+    eff_raw = record.captured_at_raw
+    eff_local = ts_ov[0] if ts_ov else record.captured_at_local
+    eff_utc = ts_ov[1] if ts_ov else record.captured_at_utc
+    eff_source = "user_override" if ts_ov else record.captured_at_source
+    eff_tz = ts_ov[2] if ts_ov else record.timezone_status
     conn.execute(
         """
         INSERT INTO video_metadata (
@@ -282,7 +313,7 @@ def _upsert_video_metadata(
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(asset_id) DO UPDATE SET
-            captured_at_raw = excluded.captured_at_raw,
+            captured_at_raw = CASE WHEN video_metadata.captured_at_source = 'user_override' AND excluded.captured_at_source = 'user_override' THEN video_metadata.captured_at_raw ELSE excluded.captured_at_raw END,
             captured_at_local = excluded.captured_at_local,
             captured_at_utc = excluded.captured_at_utc,
             captured_at_source = excluded.captured_at_source,
@@ -316,11 +347,11 @@ def _upsert_video_metadata(
         """,
         (
             asset_id,
-            record.captured_at_raw,
-            record.captured_at_local,
-            record.captured_at_utc,
-            record.captured_at_source,
-            record.timezone_status,
+            eff_raw,
+            eff_local,
+            eff_utc,
+            eff_source,
+            eff_tz,
             record.duration_seconds,
             record.video_codec,
             record.audio_codec,

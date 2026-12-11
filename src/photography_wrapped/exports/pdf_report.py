@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from photography_wrapped.db import assert_path_outside_sources, atomic_move_file
 from photography_wrapped.exports.export_runs import record_export_run
 from photography_wrapped.exports.report_data import build_annual_analytics_snapshot
 from photography_wrapped.media.thumbnails import (
@@ -466,7 +467,9 @@ def generate_pdf_report(
 ) -> dict[str, Any]:
     """Generate the 9-chapter Traditional Chinese A4 PDF report and record an export_run."""
     resolved_db = Path(db_path).expanduser()
-    out_pdf = Path(output_pdf_path).expanduser().resolve()
+    out_pdf = assert_path_outside_sources(
+        resolved_db, Path(output_pdf_path), label="PDF output path"
+    )
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
 
     browser = find_headless_browser()
@@ -526,21 +529,24 @@ def generate_pdf_report(
         if keep_html:
             out_pdf.with_suffix(".html").write_text(html_doc, encoding="utf-8")
 
-        proc = subprocess.run(
-            [
-                browser,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--no-pdf-header-footer",
-                f"--print-to-pdf={tmp_pdf}",
-                html_file.as_uri(),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=90,
-            check=False,
-        )
+        base_cmd = [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-pdf-header-footer",
+            f"--print-to-pdf={tmp_pdf}",
+            html_file.as_uri(),
+        ]
+        # Prefer Chromium WITH OS sandbox enabled; fall back to --no-sandbox only if restricted env blocks it.
+        proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=90, check=False)
+        if proc.returncode != 0 or not tmp_pdf.is_file():
+            proc = subprocess.run(
+                [base_cmd[0], "--no-sandbox", *base_cmd[1:]],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
         if proc.returncode != 0 or not tmp_pdf.is_file():
             raise PdfRenderError(
                 f"Headless browser PDF export failed (rc={proc.returncode}): {proc.stderr.strip()}"
@@ -550,7 +556,7 @@ def generate_pdf_report(
         if not ok:
             raise PdfRenderError(f"Generated PDF failed integrity check: {msg}")
 
-        os.replace(tmp_pdf, out_pdf)
+        atomic_move_file(tmp_pdf, out_pdf)
 
     eff_privacy = privacy_options or {
         "omit_exact_gps": True,

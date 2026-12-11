@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from photography_wrapped.backup import BackupError, backup_database, restore_database
-from photography_wrapped.db import check_integrity
+from photography_wrapped.db import assert_path_outside_sources, check_integrity
 from photography_wrapped.exports.pdf_report import find_headless_browser
 from photography_wrapped.gui.context import AppContext, AppPaths
 from photography_wrapped.gui.utils import tint_status_item
@@ -296,18 +296,51 @@ class SettingsPage(QWidget):
             if d:
                 self._path_edits[key].setText(d)
 
-    def save_paths(self) -> None:
+    def save_paths(self) -> bool:
+        raw_vals = {k: ed.text().strip() for k, ed in self._path_edits.items()}
+        missing = [k for k, v in raw_vals.items() if not v]
+        if missing:
+            QMessageBox.warning(
+                self,
+                "路徑設定無效",
+                f"以下 App 路徑不可留空：{', '.join(missing)}",
+            )
+            return False
+
         new_paths = AppPaths(
-            db_path=Path(self._path_edits["db_path"].text().strip()).expanduser(),
-            staging_path=Path(self._path_edits["staging_path"].text().strip()).expanduser(),
-            cache_dir=Path(self._path_edits["cache_dir"].text().strip()).expanduser(),
-            output_path=Path(self._path_edits["output_path"].text().strip()).expanduser(),
-            backup_path=Path(self._path_edits["backup_path"].text().strip()).expanduser(),
-            log_path=Path(self._path_edits["log_path"].text().strip()).expanduser(),
-            sources_config_path=Path(self._path_edits["sources_config_path"].text().strip()).expanduser(),
+            db_path=Path(raw_vals["db_path"]).expanduser(),
+            staging_path=Path(raw_vals["staging_path"]).expanduser(),
+            cache_dir=Path(raw_vals["cache_dir"]).expanduser(),
+            output_path=Path(raw_vals["output_path"]).expanduser(),
+            backup_path=Path(raw_vals["backup_path"]).expanduser(),
+            log_path=Path(raw_vals["log_path"]).expanduser(),
+            sources_config_path=Path(raw_vals["sources_config_path"]).expanduser(),
         )
+        # Refuse any App-owned path that overlaps a configured read-only source directory!
+        for label, candidate in (
+            ("資料庫路徑", new_paths.db_path),
+            ("Staging 目錄", new_paths.staging_path),
+            ("Cache 目錄", new_paths.cache_dir),
+            ("Outputs 目錄", new_paths.output_path),
+            ("Backups 目錄", new_paths.backup_path),
+            ("Logs 目錄", new_paths.log_path),
+            ("Sources 設定檔", new_paths.sources_config_path),
+        ):
+            try:
+                assert_path_outside_sources(
+                    self.ctx.paths.db_path,
+                    candidate,
+                    label=label,
+                    check_ancestor_overlap=True,
+                )
+            except ValueError as exc:
+                QMessageBox.warning(self, "拒絕不安全的路徑設定", str(exc))
+                return False
+
         self.ctx.update_paths(new_paths)
+        self.ctx.notify("已儲存 App 目錄設定", "success")
         self.run_doctor()
+        return True
 
     def reset_paths(self) -> None:
         self.ctx.update_paths(AppPaths.from_home(self.ctx.home_dir))

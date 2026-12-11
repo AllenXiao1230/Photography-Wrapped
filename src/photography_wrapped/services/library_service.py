@@ -185,8 +185,12 @@ def clear_app_thumbnail_cache(
         rows = conn.execute("SELECT id, cache_path FROM thumbnails;").fetchall()
         removed = 0
         for r in rows:
-            p = Path(str(r["cache_path"])).expanduser().resolve()
-            if p.is_relative_to(resolved_cache) and p.is_file() and not p.is_symlink():
+            raw_p = Path(str(r["cache_path"])).expanduser()
+            # Check symlink BEFORE `.resolve()` so a symlink inside cache_dir is never followed!
+            if raw_p.is_symlink():
+                continue
+            p = raw_p.resolve()
+            if p.is_relative_to(resolved_cache) and p.is_file():
                 p.unlink()
                 removed += 1
         cur = conn.execute("DELETE FROM thumbnails;")

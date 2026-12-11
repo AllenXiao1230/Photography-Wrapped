@@ -10,7 +10,7 @@
 ## 總體狀態摘要（v1.1 GUI Core 完工狀態）
 
 - **Domain / Storage / CLI / Outputs 引擎基線**：已完成 Schema v4、安全測試、掃描／關聯／分析／四項輸出核心。
-- **Desktop GUI Core 主線（Sprint 1–4 + v1.1 規格對齊強化 + 全來源零複製純 Metadata/EXIF 與 Immich 唯讀 API）**：**全部完成並通過自動化驗收（90 passed + macOS `.app` 建置與啟動 smoke test 通過）** — 涵蓋 Schema v4、獨立 `spawn` Worker Process（Pause/Resume/Cancel/Checkpoints、非阻塞跨頁驗證）、PySide6 九大核心畫面、**全來源零複製純 Metadata/EXIF 模式（Immich 純 JSON 同步下載照片 0 B + 本機／外接／匯出資料夾免複製直接唯讀掃描，支援 Tailscale、自簽 HTTPS、自訂 CA、Cloudflare Proxy 重試與 Access Token、愛心收藏與相簿標籤同步）**與 Apple Silicon 雙擊 `.app` 封裝；僅剩使用者本機真實素材實測待執行。
+- **Desktop GUI Core 主線（Sprint 1–4 + v1.1 規格對齊強化 + 全來源零複製純 Metadata/EXIF 與 Immich 唯讀 API + 全程式資安與健壯性強化）**：**全部完成並通過自動化驗收（96 passed + macOS `.app` 建置與啟動 smoke test 通過）** — 涵蓋 Schema v4、獨立 `spawn` Worker Process（Pause/Resume/Cancel/Checkpoints、非阻塞跨頁驗證）、PySide6 九大核心畫面、**全來源零複製純 Metadata/EXIF 模式（Immich 純 JSON 同步下載照片 0 B + 本機／外接／匯出資料夾免複製直接唯讀掃描，支援 Tailscale、自簽 HTTPS、自訂 CA、Cloudflare Proxy 重試與 Access Token、愛心收藏與相簿標籤同步）**、**13 項資安／隱私／唯讀邊界與邏輯強化（本機 HTTP Server XSS/CSRF/DNS Rebinding/快取越界防護、Immich 跨源導向憑證防洩漏與 ±14h 時區查詢窗、FFmpeg/FFprobe `protocol_whitelist`、全輸出器 `mkdir` 前唯讀隔離檢查、symlink 預解引用守衛、CSV 公式中和、時間戳備份清理排序、人工時間覆寫保留、精選欄位清空與 LIKE 跳脫）**與 Apple Silicon 雙擊 `.app` 封裝；僅剩使用者本機真實素材實測待執行。
 
 ---
 

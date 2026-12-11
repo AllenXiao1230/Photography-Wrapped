@@ -208,6 +208,18 @@ def set_user_override(
                         """,
                         (captured_at, eff_local, eff_utc, eff_tz or "unknown", asset_id),
                     )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO video_metadata (
+                            asset_id, captured_at_raw, captured_at_local, captured_at_utc,
+                            captured_at_source, timezone_status, tool_name, extracted_at,
+                            metadata_status, retryable
+                        )
+                        VALUES (?, ?, ?, ?, 'user_override', ?, 'user_override', ?, 'ok', 0);
+                        """,
+                        (asset_id, captured_at, eff_local, eff_utc, eff_tz or "unknown", now),
+                    )
 
         new_snapshot = dict(
             conn.execute("SELECT * FROM user_overrides WHERE asset_id = ?;", (asset_id,)).fetchone()

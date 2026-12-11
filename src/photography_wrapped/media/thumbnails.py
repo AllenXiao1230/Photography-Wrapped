@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -93,6 +94,8 @@ def _generate_photo_thumb(src_file: Path, dest_tmp: Path, *, max_edge: int) -> t
                 "-y",
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file,pipe",
                 "-i",
                 str(src_file),
                 "-frames:v",
@@ -123,6 +126,8 @@ def _generate_video_poster(src_file: Path, dest_tmp: Path, *, max_edge: int) -> 
             "-y",
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-ss",
             "00:00:00.2",
             "-i",
@@ -147,6 +152,8 @@ def _generate_video_poster(src_file: Path, dest_tmp: Path, *, max_edge: int) -> 
             "-y",
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-i",
             str(src_file),
             "-frames:v",
@@ -175,6 +182,8 @@ def _generate_video_proxy(src_file: Path, dest_tmp: Path) -> tuple[bool, str, st
             "-y",
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-i",
             str(src_file),
             "-vf",
@@ -268,13 +277,19 @@ def generate_asset_thumbnail(
         raise FileNotFoundError(f"No available source file on disk for asset #{asset_id}.")
 
     src_file = Path(loc["absolute_path_snapshot"])
-    sha = str(asset["sha256"])
+    raw_sha = str(asset["sha256"])
+    # Ensure safe alphanumeric filename even for prefixed remote keys like `immich:sha1:...`
+    safe_key = (
+        raw_sha
+        if raw_sha.isalnum() and len(raw_sha) >= 16
+        else hashlib.sha256(raw_sha.encode("utf-8")).hexdigest()
+    )
     ext = spec["ext"]
-    out_dir = cache_real / variant / sha[:2]
+    out_dir = cache_real / variant / safe_key[:2]
     out_dir.mkdir(parents=True, exist_ok=True)
-    final_path = out_dir / f"{sha}.{ext}"
+    final_path = out_dir / f"{safe_key}.{ext}"
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{sha[:12]}_", suffix=f".{ext}", dir=str(out_dir))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_key[:12]}_", suffix=f".{ext}", dir=str(out_dir))
     os.close(fd)
     tmp_path = Path(tmp_name)
 

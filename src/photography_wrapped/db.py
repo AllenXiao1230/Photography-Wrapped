@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,3 +132,62 @@ def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
         (table_name,),
     ).fetchone()
     return row is not None
+
+
+def assert_path_outside_sources(
+    db_path: Path,
+    target_path: Path,
+    *,
+    label: str = "Output path",
+    check_ancestor_overlap: bool = False,
+) -> Path:
+    """Refuse any write target that equals or resides inside a configured read-only source directory.
+
+    Call this BEFORE calling `mkdir()` on target_path.
+    """
+    resolved_target = Path(target_path).expanduser().resolve()
+    resolved_db = Path(db_path).expanduser()
+    if not resolved_db.exists():
+        return resolved_target
+
+    with connect_db(resolved_db, read_only=True) as conn:
+        if not table_exists(conn, "sources"):
+            return resolved_target
+        rows = conn.execute("SELECT id, configured_path FROM sources;").fetchall()
+
+    for row in rows:
+        raw_p = str(row["configured_path"] or "").strip()
+        if not raw_p or raw_p.startswith(("immich://", "http://", "https://")):
+            continue
+        src_real = Path(os.path.expandvars(raw_p)).expanduser().resolve()
+        inside_source = resolved_target == src_real or resolved_target.is_relative_to(src_real)
+        contains_source = check_ancestor_overlap and src_real.is_relative_to(resolved_target)
+        if inside_source or contains_source:
+            raise ValueError(
+                f"Safety violation: {label} ({resolved_target}) overlaps read-only source "
+                f"{row['id']!r} ({src_real}). Refusing to write."
+            )
+    return resolved_target
+
+
+def atomic_move_file(src_tmp: Path, dst_final: Path) -> None:
+    """Atomically move `src_tmp` to `dst_final`, safely handling cross-device volumes (EXDEV)."""
+    try:
+        os.replace(src_tmp, dst_final)
+        return
+    except OSError as exc:
+        if exc.errno != 18:  # EXDEV
+            raise
+    dst_final.parent.mkdir(parents=True, exist_ok=True)
+    fd, staged_name = tempfile.mkstemp(
+        prefix=f".{dst_final.name}.", suffix=".tmp", dir=str(dst_final.parent)
+    )
+    os.close(fd)
+    staged_path = Path(staged_name)
+    try:
+        shutil.copy2(src_tmp, staged_path)
+        os.replace(staged_path, dst_final)
+        src_tmp.unlink(missing_ok=True)
+    except Exception:
+        staged_path.unlink(missing_ok=True)
+        raise

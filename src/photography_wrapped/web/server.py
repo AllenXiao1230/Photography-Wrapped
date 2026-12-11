@@ -1,8 +1,12 @@
 """Localhost-only Asset Browser & Interactive Wrapped HTTP Server (Phase 5 & Phase 6).
 
-Security invariant (Master Plan §15):
-- Strictly binds ONLY to loopback addresses (127.0.0.1 / localhost).
-- Refuses non-localhost hosts to prevent accidental LAN/public exposure.
+Security invariants (Master Plan §15):
+- Strictly binds ONLY to loopback addresses (127.0.0.1 / localhost / ::1).
+- Validates Host header on every request to defeat DNS Rebinding.
+- Enforces JSON Content-Type, same-origin / Sec-Fetch-Site checks, and per-instance
+  CSRF token on browser POST mutations.
+- Escapes all dynamic DOM values and sets CSP / nosniff / X-Frame-Options headers.
+- Enforces cache-directory containment on thumbnail serving.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import re
+import secrets
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,30 +42,34 @@ from photography_wrapped.web.browser_api import query_assets
 from photography_wrapped.web.wrapped_builder import render_wrapped_html
 
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+MAX_JSON_BODY_BYTES = 1024 * 1024
 
-BROWSER_HTML = """<!DOCTYPE html>
+
+def _render_browser_html(csrf_token: str) -> str:
+    safe_token = json.dumps(csrf_token)
+    return f"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Photography Wrapped — 本機素材瀏覽器</title>
 <style>
-  :root { --bg:#0f1115; --panel:#171a21; --panel2:#202531; --text:#eef1f7; --muted:#98a2b3; --accent:#f59e0b; --border:#2a3140; }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font-family:"PingFang TC","Noto Sans TC",-apple-system,sans-serif; }
-  header { display:flex; justify-content:space-between; align-items:center; padding:14px 22px; background:var(--panel); border-bottom:1px solid var(--border); }
-  .brand { font-weight:700; color:var(--accent); }
-  a.btn, button.btn { padding:6px 12px; border-radius:8px; border:1px solid var(--border); background:var(--panel2); color:var(--text); cursor:pointer; text-decoration:none; font-size:13px; }
-  .filters { display:flex; flex-wrap:wrap; gap:10px; padding:14px 22px; background:var(--panel); border-bottom:1px solid var(--border); }
-  select, input { background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:13px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(260px,1fr)); gap:16px; padding:20px 22px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
-  .thumb { aspect-ratio:4/3; background:var(--panel2); display:flex; align-items:center; justify-content:center; color:var(--muted); overflow:hidden; }
-  .thumb img { width:100%; height:100%; object-fit:cover; }
-  .meta { padding:12px; font-size:12px; display:flex; flex-direction:column; gap:5px; }
-  .badge { display:inline-block; padding:2px 6px; border-radius:999px; background:var(--panel2); border:1px solid var(--border); color:var(--accent); font-size:11px; margin-right:4px; }
-  .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
-  .muted { color:var(--muted); }
+  :root {{ --bg:#0f1115; --panel:#171a21; --panel2:#202531; --text:#eef1f7; --muted:#98a2b3; --accent:#f59e0b; --border:#2a3140; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; background:var(--bg); color:var(--text); font-family:"PingFang TC","Noto Sans TC",-apple-system,sans-serif; }}
+  header {{ display:flex; justify-content:space-between; align-items:center; padding:14px 22px; background:var(--panel); border-bottom:1px solid var(--border); }}
+  .brand {{ font-weight:700; color:var(--accent); }}
+  a.btn, button.btn {{ padding:6px 12px; border-radius:8px; border:1px solid var(--border); background:var(--panel2); color:var(--text); cursor:pointer; text-decoration:none; font-size:13px; }}
+  .filters {{ display:flex; flex-wrap:wrap; gap:10px; padding:14px 22px; background:var(--panel); border-bottom:1px solid var(--border); }}
+  select, input {{ background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:13px; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(260px,1fr)); gap:16px; padding:20px 22px; }}
+  .card {{ background:var(--panel); border:1px solid var(--border); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }}
+  .thumb {{ aspect-ratio:4/3; background:var(--panel2); display:flex; align-items:center; justify-content:center; color:var(--muted); overflow:hidden; }}
+  .thumb img {{ width:100%; height:100%; object-fit:cover; }}
+  .meta {{ padding:12px; font-size:12px; display:flex; flex-direction:column; gap:5px; }}
+  .badge {{ display:inline-block; padding:2px 6px; border-radius:999px; background:var(--panel2); border:1px solid var(--border); color:var(--accent); font-size:11px; margin-right:4px; }}
+  .actions {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }}
+  .muted {{ color:var(--muted); }}
 </style>
 </head>
 <body>
@@ -82,56 +91,127 @@ BROWSER_HTML = """<!DOCTYPE html>
 </div>
 <div class="grid" id="assetGrid"></div>
 <script>
-async function loadCollections() {
+const CSRF_TOKEN = {safe_token};
+function esc(s) {{
+  return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+}}
+async function loadCollections() {{
   const res = await fetch('/api/collections');
   const data = await res.json();
   const sel = document.getElementById('fCol');
-  sel.innerHTML = '<option value="">全部精選集</option>' +
-    (data.collections || []).map(c => `<option value="${c.slug}">${c.title} (${c.item_count})</option>`).join('');
-}
-async function loadAssets() {
+  sel.innerHTML = '';
+  const allOpt = document.createElement('option');
+  allOpt.value = '';
+  allOpt.textContent = '全部精選集';
+  sel.appendChild(allOpt);
+  for (const c of (data.collections || [])) {{
+    const opt = document.createElement('option');
+    opt.value = String(c.slug ?? '');
+    opt.textContent = `${{c.title ?? ''}} (${{c.item_count ?? 0}})`;
+    sel.appendChild(opt);
+  }}
+}}
+async function loadAssets() {{
   const q = new URLSearchParams();
   const s = document.getElementById('fSearch').value.trim();
   if (s) q.set('search', s);
-  for (const [id, key] of [['fMedia','media_type'],['fRole','asset_role'],['fEdit','edit_status'],['fDup','has_duplicates'],['fCol','collection']]) {
+  for (const [id, key] of [['fMedia','media_type'],['fRole','asset_role'],['fEdit','edit_status'],['fDup','has_duplicates'],['fCol','collection']]) {{
     const v = document.getElementById(id).value;
     if (v) q.set(key, v);
-  }
+  }}
   const res = await fetch('/api/assets?' + q.toString());
   const data = await res.json();
-  document.getElementById('statusText').textContent = `顯示 ${data.items.length} / 共 ${data.total} 筆唯一素材`;
+  document.getElementById('statusText').textContent = `顯示 ${{data.items.length}} / 共 ${{data.total}} 筆唯一素材`;
   const grid = document.getElementById('assetGrid');
-  grid.innerHTML = data.items.map(it => `
-    <div class="card">
-      <div class="thumb"><img loading="lazy" src="/api/thumb/${it.asset_id}" onerror="this.style.display='none'; this.parentElement.textContent='${it.file_format.toUpperCase()} #${it.asset_id}';" /></div>
-      <div class="meta">
-        <div style="font-weight:600; word-break:break-all;">${it.file_name}</div>
-        <div><span class="badge">${it.file_format}</span><span class="badge">${it.asset_role}</span><span class="badge">${it.edit_status}</span></div>
-        <div class="muted">時間：${it.captured_at || '無'} (${it.timezone_status})</div>
-        <div class="muted">器材：${it.camera_model || '-'} / ${it.lens_model || '-'}</div>
-        <div class="muted">來源：${it.source_ids.join(', ')} · 副本 ${it.physical_copy_count} · #${it.sha256_short}</div>
-        <div class="muted">標籤：${it.labels.join(', ') || '無'} · 關聯 ${it.relations.length}</div>
-        <div class="actions">
-          <button class="btn" onclick="markEdited(${it.asset_id})">標為成品</button>
-          <button class="btn" onclick="markOriginal(${it.asset_id})">標為原始檔</button>
-        </div>
-      </div>
-    </div>`).join('');
-}
-async function markEdited(id) {
-  await fetch(`/api/assets/${id}/override`, {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({asset_role:'edited_export', edit_status:'edited', reason:'browser_manual_review'})
-  });
+  grid.innerHTML = '';
+  for (const it of (data.items || [])) {{
+    const aid = Number(it.asset_id);
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const thumb = document.createElement('div');
+    thumb.className = 'thumb';
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.src = `/api/thumb/${{aid}}`;
+    img.alt = String(it.file_name ?? '');
+    img.addEventListener('error', () => {{
+      thumb.textContent = `${{String(it.file_format || '').toUpperCase()}} #${{aid}}`;
+    }});
+    thumb.appendChild(img);
+    card.appendChild(thumb);
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+
+    const fname = document.createElement('div');
+    fname.style.fontWeight = '600';
+    fname.style.wordBreak = 'break-all';
+    fname.textContent = String(it.file_name ?? '');
+    meta.appendChild(fname);
+
+    const badges = document.createElement('div');
+    for (const btxt of [it.file_format, it.asset_role, it.edit_status]) {{
+      const sp = document.createElement('span');
+      sp.className = 'badge';
+      sp.textContent = String(btxt ?? '');
+      badges.appendChild(sp);
+    }}
+    meta.appendChild(badges);
+
+    const addLine = (txt) => {{
+      const d = document.createElement('div');
+      d.className = 'muted';
+      d.textContent = txt;
+      meta.appendChild(d);
+    }};
+    addLine(`時間：${{it.captured_at || '無'}} (${{it.timezone_status || 'unknown'}})`);
+    addLine(`器材：${{it.camera_model || '-'}} / ${{it.lens_model || '-'}}`);
+    addLine(`來源：${{(it.source_ids || []).join(', ')}} · 副本 ${{it.physical_copy_count ?? 0}} · #${{it.sha256_short || ''}}`);
+    addLine(`標籤：${{(it.labels || []).join(', ') || '無'}} · 關聯 ${{(it.relations || []).length}}`);
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const btnEd = document.createElement('button');
+    btnEd.className = 'btn';
+    btnEd.type = 'button';
+    btnEd.textContent = '標為成品';
+    btnEd.addEventListener('click', () => markEdited(aid));
+    const btnOrig = document.createElement('button');
+    btnOrig.className = 'btn';
+    btnOrig.type = 'button';
+    btnOrig.textContent = '標為原始檔';
+    btnOrig.addEventListener('click', () => markOriginal(aid));
+    actions.appendChild(btnEd);
+    actions.appendChild(btnOrig);
+    meta.appendChild(actions);
+
+    card.appendChild(meta);
+    grid.appendChild(card);
+  }}
+}}
+async function postJson(url, payload) {{
+  await fetch(url, {{
+    method: 'POST',
+    headers: {{
+      'Content-Type': 'application/json',
+      'X-PW-CSRF-Token': CSRF_TOKEN,
+    }},
+    body: JSON.stringify(payload),
+  }});
+}}
+async function markEdited(id) {{
+  await postJson(`/api/assets/${{id}}/override`, {{
+    asset_role: 'edited_export', edit_status: 'edited', reason: 'browser_manual_review'
+  }});
   loadAssets();
-}
-async function markOriginal(id) {
-  await fetch(`/api/assets/${id}/override`, {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({asset_role:'camera_original', edit_status:'original', reason:'browser_manual_review'})
-  });
+}}
+async function markOriginal(id) {{
+  await postJson(`/api/assets/${{id}}/override`, {{
+    asset_role: 'camera_original', edit_status: 'original', reason: 'browser_manual_review'
+  }});
   loadAssets();
-}
+}}
 document.getElementById('btnApply').addEventListener('click', loadAssets);
 loadCollections();
 loadAssets();
@@ -139,6 +219,14 @@ loadAssets();
 </body>
 </html>
 """
+
+
+def _extract_host_only(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw
+    return raw.split(":", 1)[0]
 
 
 def create_local_server(
@@ -158,11 +246,23 @@ def create_local_server(
 
     resolved_db = Path(db_path).expanduser().resolve()
     resolved_cache = Path(cache_dir).expanduser().resolve()
+    csrf_token = secrets.token_urlsafe(24)
 
     class RequestHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Silence noisy stderr request logging (avoids leaking query strings/paths)
             return
+
+        def _send_security_headers(self, *, is_html: bool = False) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if is_html:
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                    "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+                )
 
         def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -170,6 +270,7 @@ def create_local_server(
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(is_html=False)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -179,17 +280,85 @@ def create_local_server(
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(is_html=True)
             self.end_headers()
             self.wfile.write(raw)
 
+        def _validate_loopback_host(self) -> bool:
+            """Defeat DNS Rebinding by rejecting any non-loopback Host header."""
+            host_hdr = self.headers.get("Host")
+            if not host_hdr:
+                return True
+            hostname = _extract_host_only(host_hdr)
+            if hostname not in ALLOWED_LOOPBACK_HOSTS:
+                self._send_json({"error": "forbidden_host"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
+        def _validate_post_csrf_and_content_type(self) -> bool:
+            """Defeat cross-origin CSRF on POST mutations."""
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(
+                    {"error": "unsupported_media_type_require_application_json"},
+                    status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+                return False
+
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in ("same-origin", "none"):
+                self._send_json({"error": "forbidden_cross_site_request"}, status=HTTPStatus.FORBIDDEN)
+                return False
+
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                parsed_origin = urlparse(origin)
+                origin_host = (parsed_origin.hostname or "").lower()
+                srv_port = self.server.server_address[1]
+                if (
+                    parsed_origin.scheme != "http"
+                    or origin_host not in ALLOWED_LOOPBACK_HOSTS
+                    or parsed_origin.port != srv_port
+                ):
+                    self._send_json({"error": "forbidden_origin"}, status=HTTPStatus.FORBIDDEN)
+                    return False
+                # Browser requests sending Origin MUST also carry our per-instance CSRF token
+                sent_token = (self.headers.get("X-PW-CSRF-Token") or "").strip()
+                if not secrets.compare_digest(sent_token, csrf_token):
+                    self._send_json({"error": "invalid_csrf_token"}, status=HTTPStatus.FORBIDDEN)
+                    return False
+
+            referer = (self.headers.get("Referer") or "").strip()
+            if referer:
+                parsed_ref = urlparse(referer)
+                ref_host = (parsed_ref.hostname or "").lower()
+                if ref_host not in ALLOWED_LOOPBACK_HOSTS:
+                    self._send_json({"error": "forbidden_referer"}, status=HTTPStatus.FORBIDDEN)
+                    return False
+            return True
+
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0:
+            raw_len = self.headers.get("Content-Length", "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header") from exc
+            if length < 0:
+                raise ValueError("Negative Content-Length header")
+            if length > MAX_JSON_BODY_BYTES:
+                raise OverflowError("Request body exceeds 1 MB limit")
+            if length == 0:
                 return {}
-            raw = self.rfile.read(min(length, 1024 * 1024))
-            return json.loads(raw.decode("utf-8"))
+            raw = self.rfile.read(length)
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON request body must be an object")
+            return parsed
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._validate_loopback_host():
+                return
+
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
@@ -200,7 +369,7 @@ def create_local_server(
 
             try:
                 if path in ("/", "/browser"):
-                    self._send_html(BROWSER_HTML)
+                    self._send_html(_render_browser_html(csrf_token))
                     return
 
                 if path == "/wrapped":
@@ -277,7 +446,6 @@ def create_local_server(
                             if res["status"] == "ok":
                                 cached = Path(res["cache_path"])
                         except Exception:
-                            # Retry video_poster if asset is a video
                             try:
                                 res = generate_asset_thumbnail(
                                     resolved_db, aid, cache_dir=resolved_cache, variant="video_poster"
@@ -286,7 +454,13 @@ def create_local_server(
                                     cached = Path(res["cache_path"])
                             except Exception:
                                 cached = None
-                    if cached is None or not cached.is_file():
+                    # Strict cache-directory containment guard (prevents arbitrary file read via DB path)
+                    if (
+                        cached is None
+                        or cached.is_symlink()
+                        or not cached.resolve().is_relative_to(resolved_cache)
+                        or not cached.is_file()
+                    ):
                         self._send_json({"error": "thumbnail_unavailable"}, status=HTTPStatus.NOT_FOUND)
                         return
                     data = cached.read_bytes()
@@ -294,6 +468,7 @@ def create_local_server(
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(data)))
+                    self._send_security_headers(is_html=False)
                     self.end_headers()
                     self.wfile.write(data)
                     return
@@ -305,6 +480,11 @@ def create_local_server(
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._validate_loopback_host():
+                return
+            if not self._validate_post_csrf_and_content_type():
+                return
+
             parsed = urlparse(self.path)
             path = parsed.path
             try:
@@ -397,9 +577,13 @@ def create_local_server(
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+            except OverflowError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             except (ValueError, KeyError, json.JSONDecodeError) as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
-    return ThreadingHTTPServer((host, int(port)), RequestHandler)
+    srv = ThreadingHTTPServer((host, int(port)), RequestHandler)
+    srv.csrf_token = csrf_token  # type: ignore[attr-defined]
+    return srv

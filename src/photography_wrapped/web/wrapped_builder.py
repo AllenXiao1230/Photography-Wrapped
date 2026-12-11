@@ -12,6 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from photography_wrapped.db import assert_path_outside_sources
 from photography_wrapped.exports.export_runs import record_export_run
 from photography_wrapped.exports.report_data import build_annual_analytics_snapshot
 from photography_wrapped.media.thumbnails import (
@@ -464,7 +465,9 @@ def export_web_wrapped(
 ) -> dict[str, Any]:
     """Generate an offline static Interactive Web Wrapped bundle from SQLite analytics."""
     resolved_db = Path(db_path).expanduser()
-    out_dir = Path(output_dir).expanduser().resolve()
+    out_dir = assert_path_outside_sources(
+        resolved_db, Path(output_dir), label="Web Wrapped output directory", check_ancestor_overlap=True
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     snapshot = (

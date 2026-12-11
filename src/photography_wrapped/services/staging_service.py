@@ -638,18 +638,25 @@ def cleanup_incomplete_staging_batch(
 
         removed = 0
         for ent in copied_entries:
-            target = Path(ent["destination_path"]).resolve()
-            # Containment guard: never delete outside batch destination_root
-            if target.is_relative_to(dest_root) and target.is_file() and not target.is_symlink():
-                target.unlink()
-                removed += 1
+            raw_target = Path(ent["destination_path"])
+            # Check symlink BEFORE `.resolve()` so symlinks are NEVER followed or unlinked!
+            if not raw_target.is_symlink():
+                target = raw_target.resolve()
+                if target.is_relative_to(dest_root) and target.is_file():
+                    target.unlink()
+                    removed += 1
             conn.execute(
                 "UPDATE import_manifest_entries SET status = 'cleaned_up', updated_at = ? WHERE id = ?;",
                 (now, int(ent["id"])),
             )
 
         manifest_p = Path(batch["manifest_path"]) if batch.get("manifest_path") else None
-        if manifest_p and manifest_p.resolve().is_relative_to(dest_root) and manifest_p.is_file():
+        if (
+            manifest_p
+            and not manifest_p.is_symlink()
+            and manifest_p.resolve().is_relative_to(dest_root)
+            and manifest_p.is_file()
+        ):
             manifest_p.unlink(missing_ok=True)
 
         conn.execute(

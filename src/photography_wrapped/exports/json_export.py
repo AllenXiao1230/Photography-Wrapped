@@ -7,13 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from photography_wrapped.analytics.summary import build_analytics_summary
-from photography_wrapped.db import connect_db, table_exists
+from photography_wrapped.db import assert_path_outside_sources, connect_db, table_exists
 
 
 def export_summary_json(db_path: Path, output_path: Path) -> dict[str, Any]:
     """Write versioned analytics summary snapshot JSON."""
+    out = assert_path_outside_sources(db_path, Path(output_path), label="Summary JSON output path")
     summary = build_analytics_summary(db_path)
-    out = Path(output_path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return summary
@@ -243,7 +243,7 @@ def export_inventory_json(
         "assets": assets,
     }
 
-    out = Path(output_path).expanduser()
+    out = assert_path_outside_sources(db_path, Path(output_path), label="Inventory JSON output path")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return payload

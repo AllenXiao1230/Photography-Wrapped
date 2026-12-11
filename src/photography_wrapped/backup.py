@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,10 +70,23 @@ def backup_database(
     return final_path
 
 
+_BACKUP_STAMP_RE = re.compile(r"_(\d{8}T\d{6}\d*Z)\.db$")
+
+
+def _backup_sort_key(path: Path) -> tuple[str, int]:
+    m = _BACKUP_STAMP_RE.search(path.name)
+    stamp = m.group(1) if m else ""
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return (stamp, mtime_ns)
+
+
 def _prune_old_backups(dest_dir: Path, *, prefix: str, keep_last: int) -> None:
     candidates = sorted(
-        (p for p in dest_dir.glob(f"{prefix}*.db") if p.is_file()),
-        key=lambda p: p.name,
+        (p for p in dest_dir.glob(f"{prefix}*.db") if p.is_file() and not p.is_symlink()),
+        key=_backup_sort_key,
         reverse=True,
     )
     for stale in candidates[keep_last:]:
